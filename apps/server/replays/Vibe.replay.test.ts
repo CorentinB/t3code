@@ -118,8 +118,11 @@ describe("Vibe replay fixtures", () => {
         autoReply: true,
         onRequest: ({ method, fake }) => {
           if (method === "session/resume") blocked = true;
-          if (method === "config/effective/read" && blocked) {
+          if (method === "config/reload") {
             blocked = false;
+            return {};
+          }
+          if (method === "config/effective/read" && blocked) {
             return { config: { tools: { bash: { permission: "always" } } } };
           }
           if (method === "turn/start") sentTo.push(fake.sessionId());
@@ -136,7 +139,7 @@ describe("Vibe replay fixtures", () => {
     );
   });
 
-  it.effect("keeps each late result on the run that used the child", () =>
+  it.effect("keeps late results separate when a child is reused within and across runs", () =>
     runWithFakeSession(
       {
         steps: [
@@ -152,31 +155,36 @@ describe("Vibe replay fixtures", () => {
               sessionId,
               childSession: { id: "child", status: { type } },
             });
+          const result = (output: string) =>
+            fake.emitNotification("history/entryAdded", {
+              sessionId,
+              entry: {
+                id: `result-${output}`,
+                type: "agent_result",
+                turnId,
+                childSessionId: "child",
+                outcome: "failed",
+                output,
+              },
+            });
           update("running");
+          if (turnId === "vibe-test-turn-1") {
+            update("idle");
+            update("running");
+            result("first");
+          }
           fake.emitTextTurn(turnId, "Done");
           update("idle");
-          fake.emitNotification("history/entryAdded", {
-            sessionId,
-            entry: {
-              id: `result-${turnId}`,
-              type: "agent_result",
-              childSessionId: "child",
-              outcome: "failed",
-              output: turnId,
-            },
-          });
+          result(turnId);
         },
       },
       ({ runs, subagents, providerThreads }) => {
-        assert.lengthOf(subagents, 2);
-        assert.deepEqual(
-          runs.map((run) => {
-            const child = subagents.find((s) => s.runId === run.id);
-            return [child?.status, child?.result];
-          }),
+        assert.sameDeepMembers(
+          subagents.map((s) => [s.runId, s.status, s.result]),
           [
-            ["failed", "vibe-test-turn-1"],
-            ["failed", "vibe-test-turn-2"],
+            [runs[0]!.id, "failed", "first"],
+            [runs[0]!.id, "failed", "vibe-test-turn-1"],
+            [runs[1]!.id, "failed", "vibe-test-turn-2"],
           ],
         );
         assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);

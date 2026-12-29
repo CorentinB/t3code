@@ -930,7 +930,10 @@ export interface ProviderAdapterSessionRuntime {
   readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
   /** Called with the original item after the event pump has persisted or forwarded its update. */
   readonly onTurnItemDelivered?: (item: OrchestrationV2TurnItem) => void;
-  /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
+  /**
+   * Manager runtimes broadcast independent subscriptions. With untilRunOrdinal, accept only the
+   * run's own terminal and always close after its final writes, even on failure. The pump waits there.
+   */
   readonly subscribeEvents?: (
     accept?: (event: ProviderAdapterEvent) => boolean,
     untilRunOrdinal?: number,

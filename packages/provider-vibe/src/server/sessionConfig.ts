@@ -49,6 +49,23 @@ const decodeModelWrite = Schema.decodeUnknownEffect(
 );
 export type VibeModelConfig = typeof activeModelConfig.Type;
 
+const allowedByDefault = new Set([
+  "read_file",
+  "grep",
+  "search",
+  "todo",
+  "skill",
+  "web_search",
+  "ask_user_question",
+]);
+
+function grantsAllPaths(rule: string) {
+  return (
+    (rule.includes("*") && /^[*?/\\]+$/.test(rule)) ||
+    /^vibe-path(?:-read)?:directory(?:_recursive)?:(?:[A-Za-z]:)?[/\\]+$/.test(rule)
+  );
+}
+
 export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: ProviderInstanceId) {
   // Vibe can add a requested level to the runtime's list. Validate against the
   // channel's original config before passing any thinking override.
@@ -56,6 +73,11 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
   let aliases:
     | { sessionId: string; values: Readonly<Record<string, readonly string[]>> }
     | undefined;
+  const reloadConfig = Effect.fnUntraced(function* (sessionId: string) {
+    yield* rpc("config/reload", { sessionId });
+    catalog = undefined;
+    aliases = undefined;
+  });
   const readEffectiveConfig = Effect.fnUntraced(function* (sessionId: string) {
     const { config } = yield* rpc("config/effective/read", { sessionId }).pipe(
       Effect.flatMap(decodeEffectiveConfig),
@@ -140,16 +162,28 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       );
       // Vibe keys MCP tools by their configured names, including server aliases.
       for (const [name, tool] of Object.entries(config.tools)) {
-        if (name === "read_file" || name === "grep" || name === "search") continue;
-        if (mode === "auto-accept-edits" && (name === "write_file" || name === "edit")) continue;
+        if (allowedByDefault.has(name)) continue;
+        const editsFiles = name === "write_file" || name === "edit";
         const { permission } = tool;
-        if (permission === "never") continue;
-        if (permission !== undefined && permission !== "ask")
+        if (
+          permission !== undefined &&
+          permission !== "ask" &&
+          permission !== "never" &&
+          !(editsFiles && mode === "auto-accept-edits" && permission === "always")
+        )
           return yield* protocolError(
             `Cannot safely use ${mode}. Check tools.${name}.permission in Vibe.`,
           );
+        // Vibe matches file grants before "never" and workspace checks. Web fetch uses literal origins.
+        if (!editsFiles && (permission === "never" || name === "web_fetch")) continue;
         for (const field of ["allowlist", "allowlist_extra"] as const) {
-          if (tool[field]?.some((rule) => typeof rule === "string" && /^\*+$/.test(rule.trim())))
+          if (
+            tool[field]?.some(
+              (rule) =>
+                typeof rule === "string" &&
+                (editsFiles ? grantsAllPaths(rule.trim()) : /^\*+$/.test(rule.trim())),
+            )
+          )
             return yield* protocolError(
               `Cannot safely use ${mode}. Check tools.${name}.${field} in Vibe.`,
             );
@@ -181,5 +215,5 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     return result.status === "pending" ? undefined : result.runtime.config;
   });
 
-  return { resolveModel, readRuntime, writeModel };
+  return { resolveModel, readRuntime, writeModel, reloadConfig };
 }

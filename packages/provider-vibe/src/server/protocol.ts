@@ -399,6 +399,8 @@ function grantLabel(detail: Record<string, unknown>, choice: string): string | u
   for (const scope of scopes) {
     const rule = asRecord(scope);
     const subject = asString(rule?.subject);
+    // Vibe persists a whole-tool grant as permission = "always" across all threads.
+    if (choice === "approve_permanently" && rule?.kind === "tool") return undefined;
     switch (rule?.kind) {
       case "workspace_edits":
         labels.push("workspace edits");

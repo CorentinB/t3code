@@ -3140,9 +3140,12 @@ export const layerWithOptions = (
                 ? Effect.succeed(signal.event)
                 : Effect.failCause(signal.cause),
             ),
-            Stream.ensuring(close),
           );
-          return { events, close } satisfies ProviderAdapter.ProviderAdapterEventSubscription;
+          // A run with a terminal barrier closes explicitly after its failure recovery writes.
+          return {
+            events: terminal ? events : Stream.ensuring(events, close),
+            close,
+          } satisfies ProviderAdapter.ProviderAdapterEventSubscription;
         },
       );
 

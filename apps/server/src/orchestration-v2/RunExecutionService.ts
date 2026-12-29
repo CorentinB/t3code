@@ -481,6 +481,7 @@ export function makeProviderSnapshotFilter(
   identity: ProviderEventRouteIdentity,
   relatedThreadIds: ReadonlyArray<ThreadId> = [],
   initialTurnId: ProviderTurnId | null = null,
+  untilRootTerminal = false,
 ) {
   const threads = new Set([identity.threadId, ...relatedThreadIds]);
   let rootTurnId = initialTurnId;
@@ -507,6 +508,13 @@ export function makeProviderSnapshotFilter(
           rootTurnId = event.providerTurn.id;
         break;
       case "turn.terminal":
+        // The session pump may wait for this consumer to close only on its own terminal.
+        if (
+          untilRootTerminal &&
+          (event.providerThreadId !== identity.providerThreadId ||
+            event.providerTurnId !== rootTurnId)
+        )
+          return false;
         if (event.providerTurnId === rootTurnId) ended = true;
         break;
       case "message.updated":
@@ -1535,19 +1543,24 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
+        const sharedSession =
+          input.session.providerSession.capabilities.sessions
+            .supportsMultipleProviderThreadsPerSession;
+        const sessionOwnsBackgroundWork =
+          !sharedSession && input.session.sessionOwnsBackgroundWork === true;
         const eventSubscription =
           input.session.subscribeEvents === undefined
             ? { events: input.session.events, close: Effect.void }
             : yield* input.session.subscribeEvents(
-                input.session.providerSession.capabilities.sessions
-                  .supportsMultipleProviderThreadsPerSession
+                sharedSession || sessionOwnsBackgroundWork
                   ? makeProviderSnapshotFilter(
                       routeIdentity,
                       input.relatedThreadIds,
                       input.attempt.providerTurnId,
+                      sessionOwnsBackgroundWork,
                     )
                   : undefined,
-                input.session.sessionOwnsBackgroundWork ? input.run.ordinal : undefined,
+                sessionOwnsBackgroundWork ? input.run.ordinal : undefined,
               );
         const inheritedBackgroundTurnItems = yield* (
           input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
@@ -2042,7 +2055,7 @@ export const layer: Layer.Layer<
             .pipe(Effect.catchCause(() => Effect.succeed(false)));
         });
         const shouldStopProviderEventIngestion = Effect.gen(function* () {
-          if (input.session.sessionOwnsBackgroundWork) return yield* Ref.get(rootTerminalSeen);
+          if (sessionOwnsBackgroundWork) return yield* Ref.get(rootTerminalSeen);
           if (!(yield* agentTurnsSettled)) {
             return false;
           }
@@ -2887,6 +2900,7 @@ export const layer: Layer.Layer<
                       writeIfRunCurrent: {
                         activeAttemptId: input.attempt.id,
                         expectedStatus: "running",
+                        keepStoredBackgroundTasks: sessionOwnsBackgroundWork,
                       },
                       openRunOwnedSubagents: openSubagents,
                       // The subscription is closing, so no child can settle later, whatever the root's
@@ -3107,8 +3121,7 @@ export const layer: Layer.Layer<
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",
-                            keepStoredBackgroundTasks:
-                              input.session.sessionOwnsBackgroundWork === true,
+                            keepStoredBackgroundTasks: sessionOwnsBackgroundWork,
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(
