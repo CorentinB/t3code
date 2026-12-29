@@ -829,7 +829,10 @@ export const make = Effect.gen(function* () {
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
             instance.environment,
-            hostEnvironment,
+            // Vibe sessions only inherit VIBE_HOME from their configured provider instance.
+            driver.driverKind === "vibe"
+              ? { ...hostEnvironment, VIBE_HOME: undefined }
+              : hostEnvironment,
           ),
           configured: Object.hasOwn(settings.providerInstances, id),
         };
@@ -1176,14 +1179,11 @@ export const make = Effect.gen(function* () {
         const normalizeEnvName = (name: string) =>
           hostPlatform === "win32" ? name.toUpperCase() : name;
         const safeEnvMap = new Map<string, string | null>();
-        const homeKey =
-          instance.driver === "githubCopilot"
-            ? "COPILOT_HOME"
-            : instance.driver === "vibe"
-              ? "VIBE_HOME"
-              : undefined;
-        if (homeKey && hostEnvironment[homeKey]) {
-          safeEnvMap.set(homeKey, `sha256:${hashCacheDiscriminator(hostEnvironment[homeKey])}`);
+        if (instance.driver === "githubCopilot" && hostEnvironment.COPILOT_HOME) {
+          safeEnvMap.set(
+            "COPILOT_HOME",
+            `sha256:${hashCacheDiscriminator(hostEnvironment.COPILOT_HOME)}`,
+          );
         }
         for (const variable of instance.environment ?? []) {
           const normalizedName = normalizeEnvName(variable.name);

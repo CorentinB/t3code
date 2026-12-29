@@ -8,6 +8,10 @@ describe("checkVibeProviderStatus", () => {
   it.effect("discovers models, thinking levels, context windows, version, and auth", () =>
     Effect.gen(function* () {
       const { host } = yield* makeFakeVibeHost({
+        onRequest: ({ method }) =>
+          method === "setup/status"
+            ? { provider: { name: "mistral" }, hasApiKey: true, activeCredentialSource: "cli_oidc" }
+            : undefined,
         models: [
           {
             name: "test-reasoner",
@@ -32,6 +36,7 @@ describe("checkVibeProviderStatus", () => {
       assert.strictEqual(snapshot.status, "ready");
       assert.strictEqual(snapshot.version, "3.2.2");
       assert.strictEqual(snapshot.auth.status, "authenticated");
+      assert.strictEqual(snapshot.auth.label, "Mistral account");
       assert.deepStrictEqual(snapshot.supportedRuntimeModes, [
         "approval-required",
         "auto-accept-edits",

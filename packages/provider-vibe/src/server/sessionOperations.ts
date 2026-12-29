@@ -153,6 +153,7 @@ export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
       Effect.mapError((cause) => protocolError("Could not read Vibe session history", cause)),
     )).state;
   if (state.session.id !== sessionId) return yield* protocolError("Unexpected Vibe session");
+  if (!state.history && !restart) return yield* protocolError("Missing Vibe session history");
   const pages = [state.history ?? []];
   const seen = new Set<string>();
   let cursor = state.historyBeforeCursor;
@@ -191,16 +192,28 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   const target = args.target;
   const kept = target.type === "provider_turn" ? target.providerTurn : undefined;
   const index = kept ? prompts.findIndex((e) => e.turnId === kept.nativeTurnRef?.nativeId) : -1;
-  const drop = prompts[index + 1];
-  const entryId = asString(drop?.id);
   if (
-    !drop ||
+    kept &&
+    (kept.providerThreadId !== args.providerThread.id ||
+      kept.nativeTurnRef?.strength !== "strong" ||
+      !asString(kept.nativeTurnRef.nativeId) ||
+      index < 0)
+  )
+    return yield* protocolError("Could not identify the Vibe turn to keep");
+  const drop = prompts[index + 1];
+  // T3 may retry after Vibe rewound successfully but file restoration failed.
+  if (!drop) {
+    if (
+      !kept &&
+      history.some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"))
+    )
+      return yield* protocolError("Missing Vibe turn boundary");
+    return history;
+  }
+  const entryId = asString(drop.id);
+  if (
     !entryId ||
     !asString(drop.turnId) ||
-    (kept &&
-      (kept.providerThreadId !== args.providerThread.id ||
-        kept.nativeTurnRef?.strength !== "strong" ||
-        index < 0)) ||
     !args.providerThreadTurns.some(
       (t) =>
         t.providerThreadId === args.providerThread.id &&

@@ -88,8 +88,6 @@ export const VibePublicSession = Schema.Struct({
     }),
   ),
   id: Schema.String,
-  model: Schema.optional(Schema.NullOr(Schema.String)),
-  reasoningEffort: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type VibePublicSession = typeof VibePublicSession.Type;
 
@@ -100,7 +98,6 @@ export const VibePublicSessionState = Schema.Struct({
   turns: Schema.optional(Schema.Array(VibePublicTurn)),
   childSessions: Schema.optional(Schema.Array(JsonObject)),
   backgroundProcesses: Schema.optional(Schema.Array(JsonObject)),
-  contextWindow: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 export type VibePublicSessionState = typeof VibePublicSessionState.Type;
 

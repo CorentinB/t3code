@@ -3187,7 +3187,8 @@ export const layer: Layer.Layer<
             ["turnItems"],
             {
               turnItemRunId: restartTurn.run.id,
-              turnItemStatuses: ["completed", "failed", "cancelled"],
+              // Recovery marks in-flight items cancelled before the provider can finish them.
+              turnItemStatuses: ["completed", "failed"],
             },
           );
           for (const item of turnItems) {

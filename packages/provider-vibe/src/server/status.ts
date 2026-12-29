@@ -38,7 +38,9 @@ function formatVibeAuthLabel(setup: VibeSetupStatusResult | undefined): {
   if (setup.hasApiKey === true) {
     const providerName = setup.provider?.name?.trim();
     const label =
-      setup.activeCredentialSource === "oidc" || setup.activeCredentialSource === "oauth"
+      setup.activeCredentialSource === "cli_oidc" ||
+      setup.activeCredentialSource === "oidc" ||
+      setup.activeCredentialSource === "oauth"
         ? "Mistral account"
         : providerName && providerName !== "mistral"
           ? `Mistral Vibe (${providerName})`

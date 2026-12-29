@@ -163,25 +163,24 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       },
     ];
 
-    const makeState = (sessionId: string, overrides?: Record<string, unknown>) => ({
+    const makeState = (sessionId: string) => ({
       session: {
         id: sessionId,
         cwd: "/tmp/vibe-test",
-        model: "test-model",
-        reasoningEffort: "high",
-        ...overrides,
+        model: null,
+        reasoningEffort: null,
       },
       history: historyBySession.get(sessionId) ?? [],
       turns: [],
       activeCallbacks: [],
       childSessions: [],
-      contextWindow: 262144,
     });
 
     const host: VibeHost = {
       openChannel: () =>
         Effect.sync(() => {
           let policy = "ask";
+          let activeModel = { alias: "test-model", thinking: "high" };
           const channel: VibeChannel = {
             close: Effect.void,
             initializeResult: {
@@ -211,6 +210,8 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   case "runtime/read":
                     return Effect.succeed({
                       runtime: {
+                        config: { activeModel },
+                        contextWindow: 262144,
                         activeApprovalPolicy: { name: policy },
                         bypassToolPermissions: policy === "auto-approve",
                       },
@@ -234,14 +235,14 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                       activeCredentialSource: "process_env",
                     });
                   case "session/start": {
+                    if (typeof params.model === "string")
+                      activeModel = {
+                        alias: params.model,
+                        thinking: String(params.reasoningEffort ?? "high"),
+                      };
                     currentSessionId = `${prefix}-session-${nextSession++}`;
                     historyBySession.set(currentSessionId, []);
-                    return Effect.succeed({
-                      state: makeState(
-                        currentSessionId,
-                        typeof params.model === "string" ? { model: params.model } : undefined,
-                      ),
-                    });
+                    return Effect.succeed({ state: makeState(currentSessionId) });
                   }
                   case "session/resume": {
                     const requested =
@@ -258,13 +259,15 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   case "session/approvalPolicy/update":
                     return Effect.succeed({ applied: true });
                   case "config/model/write":
+                    activeModel = {
+                      alias: String(params.modelAlias ?? activeModel.alias),
+                      thinking: String(params.reasoningEffort ?? activeModel.thinking),
+                    };
                     return Effect.succeed({
                       status: "applied",
                       rejected: false,
                       failures: [],
-                      runtime: {
-                        config: { activeModel: { alias: params.modelAlias ?? "test-model" } },
-                      },
+                      runtime: { config: { activeModel } },
                     });
                   case "session/context/inject":
                     return Effect.succeed({ entries: [] });
