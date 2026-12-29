@@ -1,3 +1,4 @@
+import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
 import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2RuntimeRequest,
@@ -27,7 +28,7 @@ type RpcCaller = (
   timeoutMs?: number,
 ) => Effect.Effect<unknown, ProviderAdapter.ProviderAdapterProtocolError>;
 
-const protocolError = (detail: string, cause?: unknown) =>
+export const protocolError = (detail: string, cause?: unknown) =>
   new ProviderAdapter.ProviderAdapterProtocolError({
     driver: VIBE_DRIVER_KIND,
     detail,
@@ -84,7 +85,7 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   readonly mcpSessions: McpProviderSessions.McpProviderSessions["Service"];
 }) {
   const mcpSession = yield* input.mcpSessions.read(input.threadId);
-  // Vibe pools HTTP clients by URL even when their Authorization headers differ.
+  // Give each credential its own endpoint, even for clients that pool by URL.
   const endpoint = mcpSession ? new URL(mcpSession.endpoint) : undefined;
   if (mcpSession && endpoint) endpoint.searchParams.set("t3Session", mcpSession.providerSessionId);
   const mcpServers =
@@ -96,6 +97,22 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
             url: endpoint.href,
             headers: { Authorization: mcpSession.authorizationHeader },
           },
+          ...(mcpSession.tools?.servers ?? []).map(({ name, transport }) =>
+            transport.type === "stdio"
+              ? {
+                  name,
+                  transport: "stdio",
+                  command: transport.command,
+                  args: transport.args,
+                  env: mcpServerVariableRecord(transport.env),
+                }
+              : {
+                  name,
+                  transport: "streamable-http",
+                  url: transport.url,
+                  headers: mcpServerVariableRecord(transport.headers),
+                },
+          ),
         ]
       : [];
   const approvalPolicy = vibeApprovalPolicyForRuntimeMode(input.runtimePolicy.runtimeMode);
@@ -103,6 +120,8 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   const workspaceFolders = input.runtimePolicy.workspace?.folders.map((f) => f.path) ?? [];
   return {
     cwd: input.cwd,
+    // T3 owns scheduling and cannot attach a run to a turn initiated by Vibe.
+    disabledTools: ["cron", "create_goal", "update_goal", "get_goal"],
     ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
     ...(extraRoots.length > 0 ? { accessRoots: extraRoots } : {}),
     approvalPolicy,

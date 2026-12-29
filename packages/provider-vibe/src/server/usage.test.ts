@@ -11,7 +11,7 @@ describe("provider-vibe usage", () => {
   it("parses unified session usage and computes uncached/cached input tokens", () => {
     const record = parseVibeSessionUsage({
       sessionDirName: "sess-dir-1",
-      listingSummaryRaw: {
+      listing: {
         entry: {
           session: {
             id: "sess-1",
@@ -60,7 +60,13 @@ describe("provider-vibe usage", () => {
           }),
         );
 
-        const scans = yield* vibeUsageReader.scan({
+        const empty = path.join(path.dirname(sessionDir), "unused");
+        yield* fs.makeDirectory(empty);
+        yield* fs.writeFileString(
+          path.join(empty, "listing-summary.json"),
+          JSON.stringify({ entry: { session: { tokenUsage: null } } }),
+        );
+        const scan = vibeUsageReader.scan({
           instances: ["vibe", "other"].map((id) => ({
             instanceId: ProviderInstanceId.make(id),
             config: ENABLED_VIBE_SETTINGS,
@@ -72,10 +78,17 @@ describe("provider-vibe usage", () => {
           retentionCutoffMs: 1_700_000_000_000,
           awaitRefresh: true,
         });
+        const scans = yield* scan;
         assert.strictEqual(scans.length, 1);
         assert.strictEqual(scans[0]?.status, "ok");
         assert.strictEqual(scans[0]?.files?.length, 1);
         assert.strictEqual(scans[0]?.files?.[0]?.records[0]?.sessionId, "sess-abc");
+        const other = path.join(path.dirname(sessionDir), "partial");
+        yield* fs.makeDirectory(other);
+        yield* fs.writeFileString(path.join(other, "listing-summary.json"), "{");
+        const partial = yield* scan;
+        assert.strictEqual(partial[0]?.status, "partial");
+        assert.strictEqual(partial[0]?.files?.length, 1);
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );

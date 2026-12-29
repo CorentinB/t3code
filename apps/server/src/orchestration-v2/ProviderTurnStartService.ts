@@ -3198,10 +3198,6 @@ export const layer: Layer.Layer<
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession,
-                ...(providerMessage.creationSource === "server" &&
-                providerMessage.id.startsWith("async-answer:")
-                  ? { answeringStoredQuestion: true }
-                  : {}),
                 ...(run.restartContinuationOfRunId === undefined
                   ? {}
                   : {

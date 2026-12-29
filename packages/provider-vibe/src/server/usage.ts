@@ -29,7 +29,7 @@ const VibeListingSummary = Schema.Struct({
       id: Schema.optional(Schema.String),
       createdAt: Schema.optional(Schema.Unknown),
       updatedAt: Schema.optional(Schema.Unknown),
-      tokenUsage: Schema.optional(VibeTokenUsage),
+      tokenUsage: Schema.optional(Schema.NullOr(VibeTokenUsage)),
     }),
     metadata: Schema.optional(
       Schema.Struct({
@@ -57,7 +57,7 @@ const decodeSessionMeta = Schema.decodeUnknownOption(VibeSessionMeta);
 
 const GATEWAY_MODEL_PREFIX = /^(?:azure_ai|vertex_ai|openai|anthropic|mistral|litellm)\//iu;
 
-export function vibeRateModel(model: string): string {
+function vibeRateModel(model: string): string {
   return model.trim().replace(GATEWAY_MODEL_PREFIX, "");
 }
 
@@ -79,17 +79,15 @@ function resolveTimestampMs(
 
 export function parseVibeSessionUsage(input: {
   readonly sessionDirName: string;
-  readonly listingSummaryRaw: unknown;
+  readonly listing: typeof VibeListingSummary.Type;
   readonly metaRaw?: unknown;
 }): UsageRecord | null {
-  const listingOpt = decodeListingSummary(input.listingSummaryRaw);
-  if (Option.isNone(listingOpt)) return null;
-  const listing = listingOpt.value;
+  const { listing } = input;
   const metaOpt = input.metaRaw !== undefined ? decodeSessionMeta(input.metaRaw) : Option.none();
   const meta = Option.getOrUndefined(metaOpt);
 
   const usage = listing.entry.session.tokenUsage;
-  if (usage === undefined) return null;
+  if (!usage) return null;
 
   const inputTokens = tokenCount(usage.inputTokens);
   const cachedInputTokens = Math.min(inputTokens, tokenCount(usage.cachedInputTokens));
@@ -181,25 +179,40 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
           continue;
         }
 
-        const files: Array<{ readonly path: string; readonly records: readonly UsageRecord[] }> =
-          [];
-        for (const entry of entries.success) {
-          if (entry.startsWith(".")) continue;
-          const sessionDir = path.join(dir, entry);
-          const listingPath = path.join(sessionDir, "listing-summary.json");
-          const listingRaw = yield* readJsonFile(fs, listingPath);
-          if (listingRaw === undefined) continue;
-          const metaRaw = yield* readJsonFile(fs, path.join(sessionDir, "meta.json"));
-          const record = parseVibeSessionUsage({
-            sessionDirName: entry,
-            listingSummaryRaw: listingRaw,
-            metaRaw,
-          });
-          if (record === null || record.timestampMs < retentionCutoffMs) continue;
-          files.push({ path: listingPath, records: [record] });
-        }
-
-        scans.push({ dir, status: "ok", files });
+        let skipped = 0;
+        const files = yield* Effect.forEach(
+          entries.success,
+          (entry) =>
+            Effect.gen(function* () {
+              if (entry.startsWith(".")) return;
+              const sessionDir = path.join(dir, entry);
+              const listingPath = path.join(sessionDir, "listing-summary.json");
+              const listingRaw = yield* readJsonFile(fs, listingPath);
+              const listing = decodeListingSummary(listingRaw);
+              if (Option.isNone(listing)) {
+                skipped++;
+                return;
+              }
+              if (!listing.value.entry.session.tokenUsage) return;
+              const updated = resolveTimestampMs(listing.value, undefined);
+              if (updated !== null && updated < retentionCutoffMs) return;
+              const metaRaw = yield* readJsonFile(fs, path.join(sessionDir, "meta.json"));
+              const record = parseVibeSessionUsage({
+                sessionDirName: entry,
+                listing: listing.value,
+                metaRaw,
+              });
+              if (record && record.timestampMs >= retentionCutoffMs)
+                return { path: listingPath, records: [record] };
+            }),
+          { concurrency: 8 },
+        );
+        scans.push({
+          dir,
+          status: skipped ? "partial" : "ok",
+          ...(skipped ? { message: `Could not read ${skipped} Vibe session summaries.` } : {}),
+          files: files.filter((file) => file !== undefined),
+        });
       }
 
       return scans;

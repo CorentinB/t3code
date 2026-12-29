@@ -69,6 +69,7 @@ export const VibePublicError = Schema.Struct({
 export type VibePublicError = typeof VibePublicError.Type;
 
 export const VibePublicTurn = Schema.Struct({
+  finalAnswer: Schema.optional(Schema.NullOr(Schema.String)),
   id: Schema.String,
   sessionId: Schema.String,
   status: Schema.Literals(["in_progress", "completed", "failed", "interrupted"]),
@@ -222,6 +223,19 @@ export function applyVibeJsonPatch(
   source: Record<string, unknown>,
   operations: ReadonlyArray<VibeJsonPatchOperation>,
 ): Record<string, unknown> {
+  // Shell output grows with every chunk. Avoid copying the entire transcript on each append.
+  const [op] = operations;
+  if (
+    operations.length === 1 &&
+    op?.op === "append" &&
+    op.path === "/state/outputText" &&
+    typeof op.value === "string"
+  ) {
+    const state = asRecord(source.state);
+    if (state && (typeof state.outputText === "string" || state.outputText === undefined)) {
+      return { ...source, state: { ...state, outputText: (state.outputText ?? "") + op.value } };
+    }
+  }
   let root: unknown = cloneValue(source);
   for (const op of operations) {
     const segments = parseJsonPointer(op.path);

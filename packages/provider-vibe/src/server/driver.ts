@@ -69,7 +69,9 @@ export const VibeDriver: ProviderDriver<
   }) {
     const host = yield* ProviderHost.ProviderHost;
     const hostEnvironment = { ...(yield* HostProcess.Environment) };
-    delete hostEnvironment.MISTRAL_API_KEY;
+    for (const key of Object.keys(hostEnvironment)) {
+      if (key.toUpperCase() === "MISTRAL_API_KEY") delete hostEnvironment[key];
+    }
     const processEnvironment = yield* mergeProviderInstanceEnvironment(
       environment,
       hostEnvironment,

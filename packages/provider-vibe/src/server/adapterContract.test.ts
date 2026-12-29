@@ -81,6 +81,18 @@ AdapterContract.suite("VibeAdapter", {
         onCallbackResult: ({ params, fake }) => {
           const result = params.result as { output?: { decision?: { type?: string } } } | undefined;
           recordedDecision = result?.output?.decision?.type;
+          fake.emitNotification("history/entryUpdated", {
+            sessionId: fake.sessionId(),
+            turnId: approvalTurnId,
+            entryId: "cb-entry-1",
+            patch: [
+              {
+                op: "replace",
+                path: "/state",
+                value: { status: "answered", output: result?.output },
+              },
+            ],
+          });
           fake.emitTextTurn(approvalTurnId, "Approved in Vibe");
         },
       });

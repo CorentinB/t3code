@@ -20,7 +20,7 @@ import {
 import type { VibeMultiplexHost } from "./multiplexHost.ts";
 import { VibeSetupStatusResult, decodePolicies, supportedRuntimeModes } from "./protocol.ts";
 
-export const VIBE_PRESENTATION = {
+const VIBE_PRESENTATION = {
   displayName: "Mistral Vibe",
   showInteractionModeToggle: false,
   reportsContextWindow: true,
@@ -157,7 +157,7 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
         status: "warning",
         auth,
         message:
-          "Mistral Vibe is not authenticated. Configure credentials or sign in on this host.",
+          "Run `vibe` on this host to sign in or set MISTRAL_API_KEY on the provider instance.",
       },
       catalog.models,
     );

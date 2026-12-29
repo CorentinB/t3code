@@ -63,9 +63,7 @@ export function resolveVibeReasoningEffort(
   return descriptor.options.find((option) => option.id === descriptor.currentValue)?.id;
 }
 
-export function buildVibeModelCatalog(
-  config: VibeConfigReadResult["config"],
-): VibeModelCatalogResult {
+function buildVibeModelCatalog(config: VibeConfigReadResult["config"]): VibeModelCatalogResult {
   const contextWindows = new Map<string, number>();
   const activeAlias = config.activeModel?.alias?.trim() || config.defaultModelAlias?.trim();
   const rawModels: VibeModelEntry[] = [];

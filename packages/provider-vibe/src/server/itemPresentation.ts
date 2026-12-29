@@ -30,6 +30,7 @@ export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV
       return "running";
     case "completed":
       return "completed";
+    case "skipped":
     case "cancelled":
       return "cancelled";
     case "failed":
@@ -39,7 +40,7 @@ export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV
   }
 }
 
-export function vibeEffectOutputText(entry: Record<string, unknown>): string {
+function vibeEffectOutputText(entry: Record<string, unknown>): string {
   const state = asRecord(entry.state);
   const outputText = asString(state?.outputText);
   if (outputText !== undefined && outputText.length > 0) return outputText;

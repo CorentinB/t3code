@@ -146,6 +146,8 @@ export const callbackKey = (sessionId: string, callbackId: string) =>
   `${sessionId.length}:${sessionId}:${callbackId}`;
 
 export interface PendingCallbackState {
+  callback: Record<string, unknown>;
+  response?: ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput;
   readonly callbackId: string;
   readonly sessionId: string;
   readonly kind: "approval" | "user_input";
@@ -159,7 +161,6 @@ export interface PendingSteerEntry {
   readonly messageId: MessageId;
   readonly runId: RunId;
   readonly threadId: ThreadId;
-  readonly text: string;
 }
 
 export interface EntryBaseFields {
@@ -197,9 +198,11 @@ export function projectHistoryEntryEvents(input: {
   const events: ProviderAdapter.ProviderAdapterEvent[] = [];
 
   if (type === "message" && asString(entry.role) === "assistant") {
-    const text = extractMessageText(entry);
-    const status: OrchestrationV2TurnItemStatus =
-      input.forcedStatus ?? (isCompleted ? "completed" : "running");
+    const discarded = asRecord(entry.outcome)?.type === "discarded";
+    const text = discarded ? "" : extractMessageText(entry);
+    const status: OrchestrationV2TurnItemStatus = discarded
+      ? "cancelled"
+      : (input.forcedStatus ?? (isCompleted ? "completed" : "running"));
     const streaming = status === "running";
     const messageId = idAllocator.derive.messageFromProviderItem({
       driver: VIBE_DRIVER_KIND,
@@ -369,6 +372,7 @@ export function projectHistoryEntryEvents(input: {
         itemId: base.id,
         chunk: input.appendedShellDelta,
       });
+      if (finalStatus === "running") return events;
     }
     events.push({
       type: "node.updated",
@@ -507,6 +511,7 @@ export const buildPendingCallbackState = Effect.fn("VibeProjector.buildPendingCa
         questions: [...toT3UserInputQuestions(questionRequest)],
       };
       return {
+        callback: input.callback,
         callbackId,
         sessionId: cbSessionId,
         kind: "user_input",
@@ -560,7 +565,15 @@ export const buildPendingCallbackState = Effect.fn("VibeProjector.buildPendingCa
       ...(reason ? { reason } : {}),
       options: [...vibeApprovalOptions(detail)],
     };
-    return { callbackId, sessionId: cbSessionId, kind: "approval", request, node, item };
+    return {
+      callback: input.callback,
+      callbackId,
+      sessionId: cbSessionId,
+      kind: "approval",
+      request,
+      node,
+      item,
+    };
   },
 );
 
@@ -574,7 +587,8 @@ export function buildSnapshotMessages(input: {
 }): ReadonlyArray<OrchestrationV2ConversationMessage> {
   const messages: OrchestrationV2ConversationMessage[] = [];
   for (const entry of input.history) {
-    if (asString(entry.type) !== "message") continue;
+    if (asString(entry.type) !== "message" || asRecord(entry.outcome)?.type === "discarded")
+      continue;
     const role = asString(entry.role);
     if (role !== "assistant" && role !== "user") continue;
     const entryId = asString(entry.id);
@@ -583,7 +597,7 @@ export function buildSnapshotMessages(input: {
     messages.push({
       id: input.idAllocator.derive.messageFromProviderItem({
         driver: VIBE_DRIVER_KIND,
-        nativeItemId: `${input.instanceId}:${input.current.id}:${turnId}:${entryId}`,
+        nativeItemId: `${input.instanceId}:${input.current.nativeThreadRef?.nativeId ?? input.current.id}:${turnId}:${entryId}`,
       }),
       threadId: input.current.appThreadId ?? input.fallbackThreadId,
       runId: null,

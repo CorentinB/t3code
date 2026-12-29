@@ -260,7 +260,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   case "session/approvalPolicy/update":
                     return Effect.succeed({ applied: true });
                   case "config/model/write":
-                    return Effect.succeed({ applied: true });
+                    return Effect.succeed({ status: "applied", rejected: false, failures: [] });
                   case "session/context/inject":
                     return Effect.succeed({ entries: [] });
                   case "turn/start": {
@@ -301,12 +301,12 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                         sessionId: currentSessionId,
                         turnId,
                         entry: {
-                          id: `${prefix}-steer-${nextEntry++}`,
+                          id: params.clientUserMessageId,
                           sessionId: currentSessionId,
                           turnId,
                           type: "message",
                           role: "user",
-                          source: "steer",
+                          source: "turn_steer",
                           content: [{ type: "text", text }],
                           generationStatus: "completed",
                         },
