@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
@@ -38,6 +39,7 @@ const VibeListingSummary = Schema.Struct({
     metadata: Schema.optional(
       Schema.Struct({
         active_model: Schema.optional(Schema.NullOr(Schema.String)),
+        root_session_id: Schema.optional(Schema.NullOr(Schema.String)),
       }),
     ),
   }),
@@ -163,6 +165,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
     rateModel: vibeRateModel,
     scan: Effect.fn("vibeUsageReader.scan")(function* ({
       instances,
+      settings,
       windowStartMs,
       retentionCutoffMs,
       fromMemory,
@@ -178,7 +181,12 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
 
       const unifiedDirs = new Set<string>();
       for (const instance of instances) {
-        const vibeHomeRaw = instance.environment.VIBE_HOME?.trim();
+        // The driver excludes VIBE_* from the host environment before applying overrides.
+        const overrides = yield* mergeProviderInstanceEnvironment(
+          settings.providerInstances[instance.instanceId]?.environment,
+          {},
+        );
+        const vibeHomeRaw = overrides.VIBE_HOME?.trim();
         const userHome = instance.environment.HOME ?? instance.environment.USERPROFILE ?? home;
         const vibeHome = vibeHomeRaw
           ? expandHomePath(vibeHomeRaw, userHome)
@@ -232,8 +240,8 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         }
 
         let skipped = 0;
-        const rootModels = new Map<string, string>();
-        const sessions = yield* Effect.forEach(
+        const neededRoots = new Set<string>();
+        const summaries = yield* Effect.forEach(
           entries.success,
           (entry) =>
             Effect.gen(function* () {
@@ -255,21 +263,38 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
                 skipped++;
                 return;
               }
-              if (!listing.value.entry.session.tokenUsage) return;
-              const updated = resolveTimestampMs(listing.value, undefined);
-              if (updated !== null && updated < retentionCutoffMs) return;
-              const meta = yield* fs.readFileString(path.join(sessionDir, "meta.json")).pipe(
-                Effect.map((text) => Option.getOrUndefined(decodeMetaFile(text))),
-                Effect.orElseSucceed(() => undefined),
-              );
-              const input = { sessionDirName: entry, listing: listing.value, meta };
+              const { session, metadata } = listing.value.entry;
+              const rootSessionId = session.rootSessionId ?? metadata?.root_session_id;
+              const input = { sessionDirName: entry, listing: listing.value };
               const id = sessionIdentifier(input);
-              const { rootSessionId } = listing.value.entry.session;
-              if (!rootSessionId || rootSessionId === id) {
+              const updated = resolveTimestampMs(listing.value, undefined);
+              const include =
+                !!session.tokenUsage && (updated === null || updated >= retentionCutoffMs);
+              if (include && rootSessionId && rootSessionId !== id) neededRoots.add(rootSessionId);
+              return { input, id, listingPath, rootSessionId, include };
+            }),
+          { concurrency: 8 },
+        );
+        // A parent can be older than the retention window or have no tokens of its own.
+        const rootModels = new Map<string, string>();
+        const sessions = yield* Effect.forEach(
+          summaries,
+          (summary) =>
+            Effect.gen(function* () {
+              if (!summary || (!summary.include && !neededRoots.has(summary.id))) return;
+              const { id, listingPath, rootSessionId } = summary;
+              const meta = yield* fs
+                .readFileString(path.join(path.dirname(listingPath), "meta.json"))
+                .pipe(
+                  Effect.map((text) => Option.getOrUndefined(decodeMetaFile(text))),
+                  Effect.orElseSucceed(() => undefined),
+                );
+              const input = { ...summary.input, meta };
+              if (neededRoots.has(id)) {
                 const model = sessionModel(input);
                 if (model) rootModels.set(id, model);
               }
-              return { path: listingPath, input, rootSessionId };
+              if (summary.include) return { path: listingPath, input, rootSessionId };
             }),
           { concurrency: 8 },
         );

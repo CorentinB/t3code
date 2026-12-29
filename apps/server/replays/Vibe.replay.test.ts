@@ -7,13 +7,14 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { makeFakeVibeHost, makeVibeAdapter } from "@t3tools/provider-vibe/testing";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import { itRunsReplayFixtures, runReplayFixture } from "../testkit/ProviderReplayFixtures.ts";
-import { SIMPLE_PROMPT } from "../testkit/fixtures/shared.ts";
 
 const notification = Schema.decodeUnknownSync(
   Schema.Struct({
+    id: Schema.optional(Schema.Union([Schema.Number, Schema.String])),
     method: Schema.String,
     params: Schema.Record(Schema.String, Schema.Unknown),
   }),
@@ -30,13 +31,26 @@ describe("Vibe replay fixtures", () => {
           ProviderAdapterRegistry.layerFromAdaptersEffect(
             Effect.gen(function* () {
               const { host } = yield* makeFakeVibeHost({
-                onTurnStart: ({ params, fake }) => {
-                  assert.deepEqual(params.message, [{ type: "text", text: SIMPLE_PROMPT }]);
+                autoReply: false,
+                onRequest: ({ method, params, fake }) => {
                   for (const event of transcript.entries) {
-                    if (event.type !== "emit_inbound") continue;
+                    if (event.type !== "emit_inbound" || (event.label ?? "turn/start") !== method)
+                      continue;
                     const frame = notification(event.frame);
-                    fake.emitNotification(frame.method, frame.params);
+                    const entry = frame.params.entry;
+                    if (Predicate.isObject(entry) && entry.role === "user") {
+                      assert.deepEqual(params.message, entry.content);
+                      // Vibe echoes the client's message ID, which changes on replay.
+                      fake.emitNotification(frame.method, {
+                        ...frame.params,
+                        entry: { ...entry, id: params.clientUserMessageId },
+                      });
+                    } else if (frame.id !== undefined)
+                      fake.sendServerRequest(frame.id, frame.method, frame.params);
+                    else fake.emitNotification(frame.method, frame.params);
                   }
+                  if (method === "turn/steer" || method === "turn/interrupt")
+                    return { accepted: true };
                 },
               });
               return [

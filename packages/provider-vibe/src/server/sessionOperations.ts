@@ -125,8 +125,8 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   const workspaceFolders = input.runtimePolicy.workspace?.folders.map((f) => f.path) ?? [];
   return {
     cwd: input.cwd,
-    // T3 owns scheduling and cannot attach a run to a turn initiated by Vibe.
-    disabledTools: ["cron", "create_goal", "update_goal", "get_goal"],
+    // Vibe can start turns or compact outside T3's run, blocking the next prompt.
+    disabledTools: ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
     ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
     ...(extraRoots.length > 0 ? { accessRoots: extraRoots } : {}),
     approvalPolicy,
@@ -202,8 +202,8 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   const dropIndex = history.findIndex(
     (e, i) =>
       i > index &&
-      e.type === "message" &&
-      (e.role === "user" || e.role === "assistant") &&
+      ((e.type === "message" && (e.role === "user" || e.role === "assistant")) ||
+        (e.turnId && (e.type === "reasoning" || e.type === "effect" || e.type === "callback"))) &&
       (!kept || e.turnId !== keptId),
   );
   // T3 may retry after Vibe rewound successfully but file restoration failed.

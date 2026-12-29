@@ -220,6 +220,7 @@ import { toolCallWorkspaceNeverInput } from "./tool_call_workspace_never/input.t
 import { assertCommandOutputStreamingOutput } from "./command_output_streaming/output.ts";
 import { commandOutputStreamingInput } from "./command_output_streaming/input.ts";
 import { assertTurnInterruptOutput } from "./turn_interrupt/codex_output.ts";
+import { assertVibeInterruptOutput } from "./turn_interrupt/vibe_output.ts";
 import { turnInterruptInput } from "./turn_interrupt/input.ts";
 import { fxEarlyStopInput } from "./fx_early_stop/input.ts";
 import { assertFxEarlyStopOutput } from "./fx_early_stop/fx_output.ts";
@@ -262,6 +263,8 @@ import {
   type OrchestratorReplayFixture,
   WORKSPACE_NEVER_POLICY,
 } from "./shared.ts";
+
+const VIBE_MODEL_SELECTION = { instanceId: ProviderInstanceId.make("vibe"), model: "test-model" };
 
 export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixture> = [
   {
@@ -807,7 +810,7 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
       {
         driver: ProviderDriverKind.make("vibe"),
         transcriptFile: new URL("./simple/vibe_transcript.ndjson", import.meta.url),
-        modelSelection: { instanceId: ProviderInstanceId.make("vibe"), model: "test-model" },
+        modelSelection: VIBE_MODEL_SELECTION,
         assertOutput: assertSimpleOutput,
       },
       {
@@ -937,6 +940,16 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
     name: "tool_call_read_only_on_request",
     buildInput: toolCallReadOnlyOnRequestInput,
     providers: [
+      {
+        driver: ProviderDriverKind.make("vibe"),
+        transcriptFile: new URL(
+          "./tool_call_read_only_on_request/vibe_transcript.ndjson",
+          import.meta.url,
+        ),
+        modelSelection: VIBE_MODEL_SELECTION,
+        runtimePolicyOverride: READ_ONLY_ON_REQUEST_POLICY,
+        assertOutput: assertToolCallReadOnlyOnRequestOutput,
+      },
       {
         driver: ProviderDriverKind.make("codex"),
         transcriptFile: new URL(
@@ -1743,6 +1756,12 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
     buildInput: messageSteeringInput,
     providers: [
       {
+        driver: ProviderDriverKind.make("vibe"),
+        transcriptFile: new URL("./message_steering/vibe_transcript.ndjson", import.meta.url),
+        modelSelection: VIBE_MODEL_SELECTION,
+        assertOutput: assertNativeSteerOutput,
+      },
+      {
         driver: ProviderDriverKind.make("codex"),
         transcriptFile: new URL("./message_steering/codex_transcript.ndjson", import.meta.url),
         modelSelection: CODEX_MODEL_SELECTION,
@@ -1784,6 +1803,12 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
     name: "turn_interrupt",
     buildInput: turnInterruptInput,
     providers: [
+      {
+        driver: ProviderDriverKind.make("vibe"),
+        transcriptFile: new URL("./turn_interrupt/vibe_transcript.ndjson", import.meta.url),
+        modelSelection: VIBE_MODEL_SELECTION,
+        assertOutput: assertVibeInterruptOutput,
+      },
       {
         driver: ProviderDriverKind.make("codex"),
         transcriptFile: new URL("./turn_interrupt/codex_transcript.ndjson", import.meta.url),

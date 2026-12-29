@@ -21,6 +21,7 @@ import { makeVibeHost, VibeRpcError } from "./stdioHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
 import { buildVibeContentBlocks } from "./sessionOperations.ts";
 import { makeVibeAdapter } from "./adapter.ts";
+import { vibeModelCapabilities } from "./modelCatalog.ts";
 import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
 describe("VibeAdapter", () => {
@@ -272,9 +273,15 @@ describe("VibeAdapter", () => {
             retried.messages.map((m) => m.text),
             ["first", "steer"],
           );
-          history.push({ id: "orphan", type: "message", role: "assistant", turnId: "later" });
-          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback(target))));
-          history.pop();
+          for (const entry of [
+            { type: "message", role: "assistant" },
+            { type: "effect" },
+            { type: "reasoning" },
+          ]) {
+            history.push({ ...entry, id: "orphan", turnId: "later" });
+            assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback(target))));
+            history.pop();
+          }
           const empty = yield* thread.rollback();
           assert.deepEqual(empty.messages, []);
           assert.deepEqual((yield* thread.rollback()).messages, []);
@@ -731,66 +738,63 @@ describe("VibeAdapter", () => {
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("refuses a thinking level overridden before the catalog loads", () =>
-    Effect.gen(function* () {
-      const { host, fake } = yield* makeFakeVibeHost({
-        onRequest: ({ method }) =>
-          method === "runtime/read"
-            ? {
-                runtime: {
-                  activeApprovalPolicy: { name: "ask" },
-                  bypassToolPermissions: false,
-                  config: { activeModel: { alias: "custom", thinking: "off" } },
-                },
-              }
-            : undefined,
-      });
-      const instanceId = ProviderInstanceId.make("vibe");
-      const adapter = yield* makeVibeAdapter({
-        instanceId,
-        host,
-        modelCatalog: Effect.succeed([]),
-      });
-      const client = yield* AdapterHarness.open(adapter, {
-        modelSelection: {
+  it.effect(
+    "checks thinking levels against the catalog and verifies the active model at startup",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("vibe");
+        const modelSelection = {
           instanceId,
           model: "custom",
           options: [{ id: "reasoningEffort", value: "high" }],
-        },
-      });
-      const result = yield* Effect.exit(client.ensureThread());
-      assert.equal(
-        fake.requests.find((r) => r.method === "session/start")?.params.reasoningEffort,
-        "high",
-      );
-      assert.isTrue(Exit.isFailure(result));
-      assert.include(String(result), "thinking level");
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
-  );
+        };
+        for (const [alias, thinking, reason] of [
+          ["custom", "off", "thinking level"],
+          ["forced", "high", "agent profile"],
+        ] as const) {
+          const { host, fake } = yield* makeFakeVibeHost({
+            onRequest: ({ method }) =>
+              method === "runtime/read"
+                ? {
+                    runtime: {
+                      activeApprovalPolicy: { name: "ask" },
+                      bypassToolPermissions: false,
+                      config: { activeModel: { alias, thinking } },
+                    },
+                  }
+                : undefined,
+          });
+          const adapter = yield* makeVibeAdapter({
+            instanceId,
+            host,
+            modelCatalog: Effect.succeed([]),
+          });
+          const client = yield* AdapterHarness.open(adapter, { modelSelection });
+          const failure = yield* Effect.flip(client.ensureThread());
+          assert.include(String(failure.cause), reason);
+          assert.equal(
+            fake.requests.find((r) => r.method === "session/start")?.params.reasoningEffort,
+            "high",
+          );
+        }
 
-  it.effect("refuses a model imposed by the agent before the session has a model pin", () =>
-    Effect.gen(function* () {
-      const { host } = yield* makeFakeVibeHost({
-        onRequest: ({ method }) =>
-          method === "runtime/read"
-            ? {
-                runtime: {
-                  activeApprovalPolicy: { name: "ask" },
-                  bypassToolPermissions: false,
-                  config: { activeModel: { alias: "forced", thinking: "high" } },
-                },
-              }
-            : undefined,
-      });
-      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
-      const client = yield* AdapterHarness.open(adapter, {
-        model: "test-model",
-        runtimeMode: "approval-required",
-      });
-      const result = yield* Effect.exit(client.ensureThread());
-      assert.isTrue(Exit.isFailure(result));
-      assert.include(String(result), "agent profile");
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+        const { host, fake } = yield* makeFakeVibeHost();
+        const adapter = yield* makeVibeAdapter({
+          instanceId,
+          host,
+          modelCatalog: Effect.succeed([
+            {
+              slug: "custom",
+              name: "Custom",
+              isCustom: false,
+              capabilities: vibeModelCapabilities({ thinkingLevels: ["off"] }),
+            },
+          ]),
+        });
+        const client = yield* AdapterHarness.open(adapter, { modelSelection });
+        assert.include(String((yield* Effect.flip(client.ensureThread())).cause), "thinking level");
+        assert.isFalse(fake.requests.some((r) => r.method === "session/start"));
+      }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.effect("keeps a busy session from falling back to a new conversation", () =>
@@ -847,7 +851,7 @@ describe("VibeAdapter", () => {
           if (method === "session/start" || method === "session/resume")
             assert.includeMembers(
               (params.agentConfig as { disabledTools: string[] }).disabledTools,
-              ["cron", "create_goal", "update_goal"],
+              ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
             );
         }
       }),
@@ -1020,6 +1024,22 @@ lines.on("line", line => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
+  const childApproval = {
+    callback: {
+      id: "approval",
+      sessionId: "child",
+      turnId: "child-turn",
+      type: "callback",
+      callbackId: "cb",
+      detail: {
+        kind: "approval",
+        effect: { kind: "shell", input: { command: "check" } },
+        choices: ["approve", "deny"],
+      },
+      state: { status: "open" },
+    },
+  };
+
   it.effect("stops background work before the turn ends and allows retry after timeout", () =>
     Effect.gen(function* () {
       let settled = false;
@@ -1028,7 +1048,10 @@ lines.on("line", line => {
         onRequest: ({ method, params }) => {
           if (method === "turn/interrupt") return { accepted: true };
           if (method === "session/backgroundProcess/stop")
-            return { processId: params.processId, status: "stopped" };
+            return {
+              processId: params.processId,
+              status: !settled && params.processId === "child-job" ? "running" : "stopped",
+            };
           if (method === "session/subagents/interrupt")
             return { results: [{ sessionId: "child", outcome: "interrupted" }] };
           if (method === "session/subagents/wait") {
@@ -1055,21 +1078,7 @@ lines.on("line", line => {
           backgroundProcesses: [{ processId: "child-job", command: "watch", status: "running" }],
         },
       });
-      fake.sendServerRequest(1, "callback/call", {
-        callback: {
-          id: "approval",
-          sessionId: "child",
-          turnId: "child-turn",
-          type: "callback",
-          callbackId: "cb",
-          detail: {
-            kind: "approval",
-            effect: { kind: "shell", input: { command: "check" } },
-            choices: ["approve", "deny"],
-          },
-          state: { status: "open" },
-        },
-      });
+      fake.sendServerRequest(1, "callback/call", childApproval);
       fake.emitNotification("session/snapshot", {
         sessionId: fake.sessionId(),
         state: {
@@ -1101,6 +1110,7 @@ lines.on("line", line => {
           .map((r) => r.params),
         [
           { sessionId: fake.sessionId(), processId: "job" },
+          { sessionId: "child", processId: "child-job" },
           { sessionId: "child", processId: "child-job" },
         ],
       );
@@ -1146,6 +1156,7 @@ lines.on("line", line => {
         childSession: { ...childSession, agentPath: null },
       });
       fake.emitNotification("session/childSessionUpdated", { sessionId, childSession });
+      fake.sendServerRequest(1, "callback/call", childApproval);
       fake.emitTextTurn(turnId, "Checking");
       yield* parent.awaitTerminal();
       assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
@@ -1182,6 +1193,10 @@ lines.on("line", line => {
       assert.isTrue(items[1]!.sessionScoped);
       assert.equal(client.eventsOf("subagent.updated").at(-1)?.subagent.result, "No issues");
       assert.equal(client.assistantText(next), "Answer");
+      assert.deepEqual(
+        client.eventsOf("runtime_request.updated").map((event) => event.runtimeRequest.status),
+        ["pending", "cancelled"],
+      );
       assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -1254,21 +1269,7 @@ lines.on("line", line => {
           },
           onTurnStart: ({ turnId, fake }) => {
             parentDone = true;
-            fake.sendServerRequest(1, "callback/call", {
-              callback: {
-                id: "approval",
-                sessionId: "child",
-                turnId: "child-turn",
-                type: "callback",
-                callbackId: "cb",
-                detail: {
-                  kind: "approval",
-                  effect: { kind: "shell", input: { command: "echo hello" } },
-                  choices: ["approve", "deny"],
-                },
-                state: { status: "open" },
-              },
-            });
+            fake.sendServerRequest(1, "callback/call", childApproval);
             fake.emitTextTurn(turnId, "Parent done");
           },
         });
@@ -1352,6 +1353,15 @@ lines.on("line", line => {
           ["pending", "completed"],
         );
         assert.equal(client.assistantText(turn), "Hello steered: Focus on tests");
+        fake.emitNotification("session/statsUpdated", {
+          sessionId: fake.sessionId(),
+          stats: { contextTokens: 0 },
+        });
+        const idle = yield* client.awaitEventOf(
+          "provider_thread.updated",
+          (event) => event.providerThread.contextUsage?.usedTokens === 0,
+        );
+        assert.isTrue(idle.sessionScoped);
         assert.deepInclude(
           client.eventsOf("provider_turn.updated").at(-1)?.providerTurn.tokenUsage,
           {

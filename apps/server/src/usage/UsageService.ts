@@ -829,10 +829,7 @@ export const make = Effect.gen(function* () {
           config: Option.getOrUndefined(decodeConfig(instance.config ?? {})),
           environment: yield* mergeProviderInstanceEnvironment(
             instance.environment,
-            // Vibe sessions only inherit VIBE_HOME from their configured provider instance.
-            driver.driverKind === "vibe"
-              ? { ...hostEnvironment, VIBE_HOME: undefined }
-              : hostEnvironment,
+            hostEnvironment,
           ),
           configured: Object.hasOwn(settings.providerInstances, id),
         };

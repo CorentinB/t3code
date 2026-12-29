@@ -183,7 +183,7 @@ const decodeUserQuestionRequest = Schema.decodeUnknownOption(VibeUserQuestionReq
 function discardedMessageStatus(entry: Record<string, unknown>) {
   const outcome = asRecord(entry.outcome);
   if (outcome?.type !== "discarded") return undefined;
-  if (entry.role === "assistant") {
+  if (entry.role === "assistant" || entry.type === "reasoning") {
     if (outcome.cause === "interrupt") return "interrupted";
     if (outcome.cause === "failure") return "failed";
   }

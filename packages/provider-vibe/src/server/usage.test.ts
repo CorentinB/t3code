@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { parseVibeSessionUsage, vibeUsageReader } from "./usage.ts";
-import { ENABLED_VIBE_SETTINGS, VIBE_PLATFORM_LAYER } from "./fakeVibeHost.ts";
+import { ENABLED_VIBE_SETTINGS, VIBE_DRIVER, VIBE_PLATFORM_LAYER } from "./fakeVibeHost.ts";
 
 describe("provider-vibe usage", () => {
   it("parses unified session usage and computes uncached/cached input tokens", () => {
@@ -60,9 +60,10 @@ describe("provider-vibe usage", () => {
           }),
         );
 
-        for (const [id, model] of [
-          ["child-a", null],
-          ["child-b", "other"],
+        for (const [id, model, root] of [
+          ["child-a", null, "sess-abc"],
+          ["child-b", "other", "sess-abc"],
+          ["child-c", null, "unused"],
         ] as const) {
           const child = path.join(path.dirname(sessionDir), id);
           yield* fs.makeDirectory(child);
@@ -72,11 +73,11 @@ describe("provider-vibe usage", () => {
               entry: {
                 session: {
                   id,
-                  rootSessionId: "sess-abc",
+                  rootSessionId: id === "child-c" ? null : root,
                   updatedAt: 1_770_000_000_000,
                   tokenUsage: { outputTokens: 7 },
                 },
-                metadata: { active_model: model },
+                metadata: { active_model: model, root_session_id: root },
               },
             }),
           );
@@ -87,7 +88,11 @@ describe("provider-vibe usage", () => {
         yield* fs.makeDirectory(empty);
         yield* fs.writeFileString(
           path.join(empty, "listing-summary.json"),
-          JSON.stringify({ entry: { session: { tokenUsage: null } } }),
+          JSON.stringify({ entry: { session: { id: "unused", tokenUsage: null } } }),
+        );
+        yield* fs.writeFileString(
+          path.join(empty, "meta.json"),
+          JSON.stringify({ config: { model_name: "inherited" } }),
         );
         const input = {
           instances: ["vibe", "other"].map((id) => ({
@@ -96,7 +101,18 @@ describe("provider-vibe usage", () => {
             environment: { VIBE_HOME: tmpHome },
             configured: true,
           })),
-          settings: DEFAULT_SERVER_SETTINGS,
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: Object.fromEntries(
+              ["vibe", "other"].map((id) => [
+                id,
+                {
+                  driver: VIBE_DRIVER,
+                  environment: [{ name: "VIBE_HOME", value: tmpHome, sensitive: false }],
+                },
+              ]),
+            ),
+          },
           windowStartMs: 0,
           retentionCutoffMs: 1_700_000_000_000,
           awaitRefresh: true,
@@ -110,6 +126,7 @@ describe("provider-vibe usage", () => {
             ["sess-abc", "mistral/devstral-2"],
             ["child-a", "mistral/devstral-2"],
             ["child-b", "other"],
+            ["child-c", "inherited"],
           ],
         );
         const other = path.join(path.dirname(sessionDir), "partial");
@@ -121,7 +138,7 @@ describe("provider-vibe usage", () => {
         assert.deepEqual(cached[0]?.files, scans[0]?.files);
         const partial = yield* vibeUsageReader.scan(input);
         assert.strictEqual(partial[0]?.status, "partial");
-        assert.strictEqual(partial[0]?.files?.length, 3);
+        assert.strictEqual(partial[0]?.files?.length, 4);
         const refreshing = yield* vibeUsageReader.scan({ ...input, fromMemory: true });
         assert.deepEqual(refreshing[0]?.files, partial[0]?.files);
         const later = yield* vibeUsageReader.scan({
