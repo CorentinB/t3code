@@ -1,0 +1,174 @@
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
+import { protocolError, type RpcCaller } from "./sessionOperations.ts";
+
+const activeModelConfig = Schema.Struct({
+  activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
+});
+const decodeRuntime = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    runtime: Schema.Struct({
+      config: activeModelConfig,
+      activeApprovalPolicy: Schema.Struct({ name: Schema.String }),
+      bypassToolPermissions: Schema.Boolean,
+      contextWindow: Schema.optional(Schema.Number),
+    }),
+  }),
+);
+const decodeConfig = Schema.decodeUnknownEffect(VibeConfigReadResult);
+const decodeEffectiveConfig = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    config: Schema.Struct({
+      catalog_model_aliases: Schema.optional(
+        Schema.Record(Schema.String, Schema.Array(Schema.String)),
+      ),
+      tools: Schema.Record(
+        Schema.String,
+        Schema.Struct({ permission: Schema.optional(Schema.String) }),
+      ),
+    }),
+  }),
+);
+const decodeModelWrite = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    runtime: Schema.Struct({ config: activeModelConfig }),
+    status: Schema.Literals(["applied", "pending"]),
+    rejected: Schema.optional(Schema.Boolean),
+    failures: Schema.optional(Schema.Array(Schema.String)),
+    reason: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+export type VibeModelConfig = typeof activeModelConfig.Type;
+
+export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: ProviderInstanceId) {
+  // Vibe can add a requested level to the runtime's list. Validate against the
+  // channel's original config before passing any thinking override.
+  let catalog: VibeConfigReadResult["config"] | undefined;
+  let aliases:
+    | { sessionId: string; values: Readonly<Record<string, readonly string[]>> }
+    | undefined;
+  const readEffectiveConfig = Effect.fnUntraced(function* (sessionId: string) {
+    const { config } = yield* rpc("config/effective/read", { sessionId }).pipe(
+      Effect.flatMap(decodeEffectiveConfig),
+    );
+    aliases = { sessionId, values: config.catalog_model_aliases ?? {} };
+    return config;
+  });
+  const resolveModel = Effect.fnUntraced(function* (
+    selection: ModelSelection | undefined,
+    sessionId?: string,
+    currentModel?: string | null,
+  ) {
+    if (selection && selection.instanceId !== instanceId) {
+      return yield* protocolError("Model selection belongs to another Mistral Vibe instance");
+    }
+    let modelAlias = selection?.model.trim();
+    const level = getModelSelectionStringOptionValue(selection, "reasoningEffort")?.trim();
+    const reasoningEffort =
+      level && /^(off|low|medium|high|xhigh|max)$/i.test(level)
+        ? level.toLowerCase()
+        : level || undefined;
+    const useDefault = selection && (!modelAlias || modelAlias === "default");
+    if (!useDefault && !reasoningEffort && (!sessionId || modelAlias === currentModel))
+      return { modelAlias, reasoningEffort };
+
+    catalog ??= (yield* rpc("config/read", { cwd }).pipe(
+      Effect.flatMap(decodeConfig),
+      Effect.mapError(() => protocolError("Cannot verify Vibe model settings")),
+    )).config;
+    if (useDefault)
+      modelAlias =
+        catalog.activeModel?.alias || catalog.defaultModelAlias || catalog.models?.[0]?.alias;
+    const findModel = (slug?: string) =>
+      catalog?.models?.find((m) => m.alias === slug) ??
+      (catalog?.activeModel?.alias === slug ? catalog?.activeModel : undefined);
+    let model = findModel(modelAlias);
+    if (!model && modelAlias && sessionId) {
+      if (aliases?.sessionId !== sessionId)
+        yield* readEffectiveConfig(sessionId).pipe(
+          Effect.mapError(() => protocolError("Cannot verify Vibe model aliases")),
+        );
+      const requested = modelAlias;
+      const matches = Object.entries(aliases?.values ?? {}).filter(([, names]) =>
+        names.includes(requested),
+      );
+      if (matches.length === 1) {
+        modelAlias = matches[0]![0];
+        model = findModel(modelAlias);
+      }
+    }
+    // Catalog aliases are only exposed after session/start.
+    if (!model && !sessionId && reasoningEffort)
+      return { modelAlias, reasoningEffort: undefined, deferred: true };
+    if (reasoningEffort && !model?.thinkingLevels?.includes(reasoningEffort)) {
+      return yield* protocolError(
+        `Vibe model '${modelAlias}' does not offer thinking level '${reasoningEffort}'`,
+      );
+    }
+    return { modelAlias, reasoningEffort };
+  });
+
+  const readRuntime = Effect.fnUntraced(function* (sessionId: string, mode: RuntimeMode) {
+    const { runtime } = yield* rpc("runtime/read", { sessionId }).pipe(
+      Effect.flatMap(decodeRuntime),
+      Effect.mapError((cause) => protocolError("Cannot verify Vibe runtime settings", cause)),
+    );
+    const expected = vibeApprovalPolicyForRuntimeMode(mode);
+    if (
+      runtime.activeApprovalPolicy.name !== expected ||
+      runtime.bypassToolPermissions !== (mode === "full-access")
+    ) {
+      return yield* protocolError(
+        `Vibe applied ${runtime.activeApprovalPolicy.name} (bypass: ${runtime.bypassToolPermissions}). Cannot safely use ${mode}.`,
+      );
+    }
+    // runtime/read lists tool names only. A tool can bypass the session's ask policy.
+    if (mode !== "full-access") {
+      const config = yield* readEffectiveConfig(sessionId).pipe(
+        Effect.mapError(() =>
+          protocolError(`Cannot safely use ${mode}. Cannot verify Vibe tool settings.`),
+        ),
+      );
+      const guarded = ["bash", "git_bash", "powershell"];
+      if (mode !== "auto-accept-edits") guarded.push("write_file", "edit");
+      for (const name of guarded) {
+        // Vibe omits unconfigured tools. These built-ins default to ask.
+        const permission = config.tools[name]?.permission;
+        if (permission !== undefined && permission !== "ask" && permission !== "never")
+          return yield* protocolError(
+            `Cannot safely use ${mode}. Check tools.${name}.permission in Vibe.`,
+          );
+      }
+    }
+    return runtime;
+  });
+
+  const writeModel = Effect.fnUntraced(function* (
+    sessionId: string,
+    modelAlias?: string,
+    effort?: string,
+  ) {
+    const result = yield* rpc("config/model/write", {
+      sessionId,
+      ...(modelAlias ? { modelAlias } : {}),
+      ...(effort ? { reasoningEffort: effort } : {}),
+      sessionOnly: true,
+    }).pipe(
+      Effect.flatMap(decodeModelWrite),
+      Effect.mapError((cause) => protocolError("Cannot confirm Vibe model change", cause)),
+    );
+    if (result.rejected || result.failures?.length) {
+      return yield* protocolError(
+        result.reason || result.failures?.join("; ") || "Vibe refused the model change",
+      );
+    }
+    return result.status === "pending" ? undefined : result.runtime.config;
+  });
+
+  return { resolveModel, readRuntime, writeModel };
+}

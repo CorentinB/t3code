@@ -20,6 +20,7 @@ import {
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
   asString,
+  vibeCompactionStatus,
   vibeApprovalPolicyForRuntimeMode,
   VibeSessionOpenResult,
   type VibePublicSessionState,
@@ -27,7 +28,7 @@ import {
 import { buildSnapshotMessages, VIBE_DRIVER_KIND } from "./sessionProjector.ts";
 
 const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
-type RpcCaller = (
+export type RpcCaller = (
   method: string,
   params: Record<string, unknown>,
   timeoutMs?: number,
@@ -222,6 +223,15 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
     )
   )
     return yield* protocolError("Could not identify the Vibe turn to rewind");
+  // Vibe 3.2.9 can confirm the cut but omit retained messages from the next model request.
+  if (
+    kept &&
+    history.slice(dropIndex).filter((entry) => vibeCompactionStatus(entry) === "completed").length >
+      1
+  )
+    return yield* protocolError(
+      "Vibe cannot preserve context across multiple compactions. Rewind to a more recent turn.",
+    );
   const { state } = yield* rpc("session/rewind", {
     sessionId,
     entryId,

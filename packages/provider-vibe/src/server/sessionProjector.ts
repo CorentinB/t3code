@@ -30,6 +30,7 @@ import {
 } from "./itemPresentation.ts";
 import {
   asRecord,
+  vibeCompactionStatus,
   asString,
   extractMessageText,
   toT3UserInputQuestions,
@@ -214,8 +215,9 @@ export function projectHistoryEntryEvents(input: {
   const isCompleted = asString(entry.generationStatus) === "completed";
   const events: ProviderAdapter.ProviderAdapterEvent[] = [];
 
-  if (type === "checkpoint" && entry.kind === "compaction") {
-    const status = input.forcedStatus ?? (isCompleted ? "completed" : "running");
+  const compaction = vibeCompactionStatus(entry);
+  if (compaction) {
+    const status = input.forcedStatus ?? compaction;
     events.push({
       type: "turn_item.updated",
       driver: VIBE_DRIVER_KIND,
@@ -296,7 +298,10 @@ export function projectHistoryEntryEvents(input: {
 
   if (type === "reasoning") {
     const discarded = discardedMessageStatus(entry);
-    const text = discarded === "cancelled" ? "" : (asString(entry.text) ?? "");
+    let text = discarded === "cancelled" ? "" : (asString(entry.text) ?? "");
+    if (!discarded && !text.trim() && Array.isArray(entry.summary)) {
+      text = entry.summary.filter((part) => typeof part === "string" && part.trim()).join("\n\n");
+    }
     const status: OrchestrationV2TurnItemStatus =
       discarded ?? input.forcedStatus ?? (isCompleted ? "completed" : "running");
     const streaming = status === "running";

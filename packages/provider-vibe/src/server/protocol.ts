@@ -189,6 +189,15 @@ export function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+export function vibeCompactionStatus(entry: Record<string, unknown>) {
+  if (entry.type !== "checkpoint" || entry.kind !== "compaction") return;
+  if (entry.generationStatus !== "completed") return "running";
+  // Vibe marks all terminal checkpoints completed, including unsuccessful attempts.
+  const error = asRecord(asRecord(entry.details)?.error);
+  if (!error) return "completed";
+  return error.code === "interrupted" ? "cancelled" : "failed";
+}
+
 export function extractMessageText(entry: Record<string, unknown>): string {
   const content = entry.content;
   if (!Array.isArray(content)) return "";
