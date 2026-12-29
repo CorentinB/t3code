@@ -99,10 +99,11 @@ describe("provider-vibe usage", () => {
         assert.deepEqual(refreshing[0]?.files, partial[0]?.files);
         const later = yield* vibeUsageReader.scan({
           ...input,
-          fromMemory: true,
           windowStartMs: 1_770_000_000_001,
         });
         assert.deepEqual(later[0]?.files, []);
+        const wider = yield* vibeUsageReader.scan({ ...input, fromMemory: true });
+        assert.deepEqual(wider[0]?.files, scans[0]?.files);
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );

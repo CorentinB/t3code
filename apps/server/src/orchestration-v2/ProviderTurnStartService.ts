@@ -3187,7 +3187,7 @@ export const layer: Layer.Layer<
             ["turnItems"],
             {
               turnItemRunId: restartTurn.run.id,
-              turnItemStatuses: ["completed", "failed"],
+              turnItemStatuses: ["completed", "failed", "cancelled"],
             },
           );
           for (const item of turnItems) {

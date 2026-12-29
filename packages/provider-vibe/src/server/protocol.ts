@@ -76,6 +76,7 @@ export const VibePublicTurn = Schema.Struct({
   error: Schema.optional(Schema.NullOr(VibePublicError)),
   skipReason: Schema.optional(Schema.NullOr(Schema.String)),
   rejectReason: Schema.optional(Schema.NullOr(Schema.String)),
+  stopReason: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type VibePublicTurn = typeof VibePublicTurn.Type;
 
@@ -98,6 +99,7 @@ export const VibePublicSessionState = Schema.Struct({
   historyBeforeCursor: Schema.optional(Schema.NullOr(Schema.String)),
   turns: Schema.optional(Schema.Array(VibePublicTurn)),
   childSessions: Schema.optional(Schema.Array(JsonObject)),
+  backgroundProcesses: Schema.optional(Schema.Array(JsonObject)),
   contextWindow: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 export type VibePublicSessionState = typeof VibePublicSessionState.Type;
@@ -543,7 +545,8 @@ export function toVibeUserInputCallbackOutput(
 
 export function isVibeUsageLimitError(error: VibePublicError | undefined | null): boolean {
   if (!error) return false;
-  if (error.code) return error.code === "rate_limit" || error.code === "usage_limit";
+  if (error.code === "rate_limit" || error.code === "usage_limit") return true;
+  if (error.code && error.code !== "backend_error" && error.code !== "internal_error") return false;
   const status = asRecord(error.details)?.httpStatus;
   if (typeof status === "number") return status === 402 || status === 429;
   return /(?:^|\bHTTP\s+)(?:402|429)\b|\b(?:rate[ _-]?limit(?:ed)?|usage[ _-]?limit|payment required|too many requests)\b/iu.test(

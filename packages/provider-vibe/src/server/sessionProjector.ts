@@ -60,7 +60,7 @@ export const VibeProviderCapabilities = {
   threads: {
     canCreateEmptyThread: true,
     canReadThreadSnapshot: true,
-    canRollbackThread: false,
+    canRollbackThread: true,
     canForkThread: false,
     canForkFromTurn: false,
     canForkFromSubagentThread: false,
@@ -110,9 +110,9 @@ export const VibeProviderCapabilities = {
     planDeltasHaveItemIds: false,
   },
   subagents: {
-    supportsSubagents: false,
+    supportsSubagents: true,
     exposesSubagentThreadIds: false,
-    emitsSubagentLifecycle: false,
+    emitsSubagentLifecycle: true,
     canWaitForSubagents: false,
     canCloseSubagents: false,
     canForkSubagentThread: false,
@@ -130,8 +130,8 @@ export const VibeProviderCapabilities = {
   checkpointing: {
     appCanCheckpointFilesystem: true,
     supportsNestedCheckpointScopes: true,
-    providerCanRollbackConversation: false,
-    providerRollbackReturnsSnapshot: false,
+    providerCanRollbackConversation: true,
+    providerRollbackReturnsSnapshot: true,
     providerCanReadConversationSnapshot: true,
   },
   identity: {
@@ -277,9 +277,10 @@ export function projectHistoryEntryEvents(input: {
   }
 
   if (type === "reasoning") {
-    const text = asString(entry.text) ?? "";
+    const discarded = discardedMessageStatus(entry);
+    const text = discarded === "cancelled" ? "" : (asString(entry.text) ?? "");
     const status: OrchestrationV2TurnItemStatus =
-      input.forcedStatus ?? (isCompleted ? "completed" : "running");
+      discarded ?? input.forcedStatus ?? (isCompleted ? "completed" : "running");
     const streaming = status === "running";
     events.push({
       type: "node.updated",

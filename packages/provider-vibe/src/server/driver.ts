@@ -28,7 +28,7 @@ import {
 
 import { VibeSettings } from "../settings.ts";
 import { makeVibeAdapter } from "./adapter.ts";
-import { makeVibeMultiplexHost } from "./multiplexHost.ts";
+import { makeVibeHost } from "./stdioHost.ts";
 import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
 import { TextGenerationError } from "@t3tools/contracts/git";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
@@ -70,7 +70,7 @@ export const VibeDriver: ProviderDriver<
     const host = yield* ProviderHost.ProviderHost;
     const hostEnvironment = { ...(yield* HostProcess.Environment) };
     for (const key of Object.keys(hostEnvironment)) {
-      if (key.toUpperCase() === "MISTRAL_API_KEY") delete hostEnvironment[key];
+      if (/^(?:MISTRAL_API_KEY$|VIBE_)/iu.test(key)) delete hostEnvironment[key];
     }
     const processEnvironment = yield* mergeProviderInstanceEnvironment(
       environment,
@@ -94,7 +94,7 @@ export const VibeDriver: ProviderDriver<
       continuationGroupKey: continuationIdentity.continuationKey,
     });
 
-    const multiplexHost = yield* makeVibeMultiplexHost({
+    const stdioHost = yield* makeVibeHost({
       binaryPath: effectiveConfig.binaryPath,
       environment: processEnvironment,
       cwd: host.paths.cwd,
@@ -104,7 +104,7 @@ export const VibeDriver: ProviderDriver<
           new ProviderDriverError({
             driver: DRIVER_KIND,
             instanceId,
-            detail: "Failed to initialize Mistral Vibe multiplex host.",
+            detail: "Failed to initialize Mistral Vibe stdio host.",
             cause,
           }),
       ),
@@ -120,7 +120,7 @@ export const VibeDriver: ProviderDriver<
       initialSnapshot: (settings) =>
         makePendingVibeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       refreshOnInterval: false,
-      checkProvider: checkVibeProviderStatus(effectiveConfig, multiplexHost, {
+      checkProvider: checkVibeProviderStatus(effectiveConfig, stdioHost, {
         onCatalogDiscovered: (catalog) =>
           Effect.sync(() => {
             contextWindows.clear();
@@ -144,7 +144,7 @@ export const VibeDriver: ProviderDriver<
     const modelCatalog = snapshot.getSnapshot.pipe(Effect.map((current) => current.models));
     const orchestrationAdapter = yield* makeVibeAdapter({
       instanceId,
-      host: multiplexHost,
+      host: stdioHost,
       modelCatalog,
       getContextWindow: (model) => contextWindows.get(model),
     });

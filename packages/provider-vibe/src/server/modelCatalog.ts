@@ -3,7 +3,7 @@ import { ServerProviderModel } from "@t3tools/contracts/server";
 import { createModelCapabilities, getProviderOptionDescriptors } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { VibeChannel } from "./multiplexHost.ts";
+import type { VibeChannel } from "./stdioHost.ts";
 import { VibeConfigReadResult, type VibeModelEntry } from "./protocol.ts";
 
 const REASONING_EFFORT_LABELS: Record<string, string> = {

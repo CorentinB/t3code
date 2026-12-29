@@ -5,13 +5,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { VibeSettings } from "../settings.ts";
 import {
-  isVibeMultiplexError,
-  VibeMultiplexError,
+  isVibeRpcError,
+  VibeRpcError,
   type VibeChannel,
-  type VibeMultiplexHost,
+  type VibeHost,
   type VibeNotification,
   type VibeServerRequest,
-} from "./multiplexHost.ts";
+} from "./stdioHost.ts";
 
 export const VIBE_DRIVER = ProviderDriverKind.make("vibe");
 
@@ -74,7 +74,6 @@ export interface FakeVibeHostOptions {
 export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
   Effect.sync(() => {
     const prefix = options.idPrefix ?? "vibe-test";
-    let nextChannel = 1;
     let nextSession = 1;
     let nextTurn = 1;
     let nextEntry = 1;
@@ -179,13 +178,12 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       contextWindow: 262144,
     });
 
-    const host: VibeMultiplexHost = {
+    const host: VibeHost = {
       openChannel: () =>
         Effect.sync(() => {
-          const channelId = String(nextChannel++);
           let policy = "ask";
           const channel: VibeChannel = {
-            channelId,
+            close: Effect.void,
             initializeResult: {
               serverInfo: { name: "vibe-app-server", version: "3.2.2" },
             },
@@ -199,7 +197,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   policy = String(params.approvalPolicy);
                 if (options.onRequest) {
                   const custom = options.onRequest({ method, params, timeoutMs, fake: controls });
-                  if (isVibeMultiplexError(custom))
+                  if (isVibeRpcError(custom))
                     return Effect.yieldNow.pipe(Effect.andThen(Effect.fail(custom)));
                   if (custom !== undefined) return Effect.succeed(custom);
                 }
@@ -217,6 +215,8 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                         bypassToolPermissions: policy === "auto-approve",
                       },
                     });
+                  case "config/effective/read":
+                    return Effect.succeed({ config: { tools: {} } });
                   case "config/read":
                     return Effect.succeed({
                       config: {
@@ -258,7 +258,14 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   case "session/approvalPolicy/update":
                     return Effect.succeed({ applied: true });
                   case "config/model/write":
-                    return Effect.succeed({ status: "applied", rejected: false, failures: [] });
+                    return Effect.succeed({
+                      status: "applied",
+                      rejected: false,
+                      failures: [],
+                      runtime: {
+                        config: { activeModel: { alias: params.modelAlias ?? "test-model" } },
+                      },
+                    });
                   case "session/context/inject":
                     return Effect.succeed({ entries: [] });
                   case "turn/start": {
@@ -342,7 +349,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                   }
                   default:
                     return Effect.fail(
-                      new VibeMultiplexError({
+                      new VibeRpcError({
                         operation: method,
                         detail: `Unhandled fake Vibe RPC method: ${method}`,
                       }),

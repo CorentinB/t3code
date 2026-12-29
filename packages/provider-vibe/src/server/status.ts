@@ -17,7 +17,7 @@ import {
   vibeModelCapabilities,
   type VibeModelCatalogResult,
 } from "./modelCatalog.ts";
-import type { VibeMultiplexHost } from "./multiplexHost.ts";
+import type { VibeHost } from "./stdioHost.ts";
 import { VibeSetupStatusResult, decodePolicies, supportedRuntimeModes } from "./protocol.ts";
 
 const VIBE_PRESENTATION = {
@@ -76,7 +76,7 @@ export const makePendingVibeProvider = Effect.fn("makePendingVibeProvider")(func
 
 export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(function* (
   settings: VibeSettings,
-  host: VibeMultiplexHost,
+  host: VibeHost,
   options?: {
     readonly onCatalogDiscovered?: (catalog: VibeModelCatalogResult) => Effect.Effect<void>;
     readonly startupTimeoutMs?: number;

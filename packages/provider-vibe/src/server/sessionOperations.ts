@@ -18,7 +18,12 @@ import {
   isProviderNativeImageAttachment,
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
-import { vibeApprovalPolicyForRuntimeMode, VibeSessionOpenResult } from "./protocol.ts";
+import {
+  asString,
+  vibeApprovalPolicyForRuntimeMode,
+  VibeSessionOpenResult,
+  type VibePublicSessionState,
+} from "./protocol.ts";
 import { buildSnapshotMessages, VIBE_DRIVER_KIND } from "./sessionProjector.ts";
 
 const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
@@ -129,51 +134,109 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   };
 });
 
-export const readVibeThreadSnapshot = Effect.fn("VibeOps.readThreadSnapshot")(function* (input: {
-  readonly rpc: RpcCaller;
-  readonly nativeSessionId: string;
+const decodeHistoryPage = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    items: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+    nextCursor: Schema.optional(Schema.NullOr(Schema.String)),
+  }),
+);
+
+export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
+  rpc: RpcCaller,
+  sessionId: string,
+  restart?: { readonly state: VibePublicSessionState; readonly turnId: string },
+) {
+  const state =
+    restart?.state ??
+    (yield* rpc("session/read", { sessionId, history: { limit: 500 }, turns: null }).pipe(
+      Effect.flatMap(decodeSessionOpen),
+      Effect.mapError((cause) => protocolError("Could not read Vibe session history", cause)),
+    )).state;
+  if (state.session.id !== sessionId) return yield* protocolError("Unexpected Vibe session");
+  const pages = [state.history ?? []];
+  const seen = new Set<string>();
+  let cursor = state.historyBeforeCursor;
+  // session/read accepts a page size but only history/list advances the cursor.
+  while (cursor) {
+    if (
+      restart &&
+      pages.at(-1)?.some((e) => e.turnId === restart.turnId && e.source === "turn_start")
+    )
+      break;
+    if (seen.has(cursor)) return yield* protocolError("Repeated Vibe history cursor");
+    seen.add(cursor);
+    const page = yield* rpc("session/history/list", {
+      sessionId,
+      page: { limit: 500, direction: "backward", cursor },
+    }).pipe(
+      Effect.flatMap(decodeHistoryPage),
+      Effect.mapError((cause) => protocolError("Could not read older Vibe history", cause)),
+    );
+    if (!page.items.length) return yield* protocolError("Incomplete Vibe history");
+    pages.push(page.items);
+    cursor = page.nextCursor;
+  }
+  return pages.reverse().flat();
+});
+
+export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
+  rpc: RpcCaller,
+  sessionId: string,
+  args: ProviderAdapter.ProviderAdapterRollbackThreadInput,
+) {
+  const history = yield* readVibeHistory(rpc, sessionId);
+  const prompts = history.filter(
+    (e) => e.type === "message" && e.role === "user" && e.source === "turn_start",
+  );
+  const target = args.target;
+  const kept = target.type === "provider_turn" ? target.providerTurn : undefined;
+  const index = kept ? prompts.findIndex((e) => e.turnId === kept.nativeTurnRef?.nativeId) : -1;
+  const drop = prompts[index + 1];
+  const entryId = asString(drop?.id);
+  if (
+    !drop ||
+    !entryId ||
+    !asString(drop.turnId) ||
+    (kept &&
+      (kept.providerThreadId !== args.providerThread.id ||
+        kept.nativeTurnRef?.strength !== "strong" ||
+        index < 0)) ||
+    !args.providerThreadTurns.some(
+      (t) =>
+        t.providerThreadId === args.providerThread.id &&
+        t.nativeTurnRef?.strength === "strong" &&
+        t.nativeTurnRef.nativeId === drop.turnId,
+    )
+  )
+    return yield* protocolError("Could not identify the Vibe turn to rewind");
+  const { state } = yield* rpc("session/rewind", {
+    sessionId,
+    entryId,
+    inplace: true,
+    restoreFiles: false,
+    stopBackgroundProcesses: false,
+  }).pipe(
+    Effect.flatMap(decodeSessionOpen),
+    Effect.mapError((cause) => protocolError("Could not rewind the Vibe session", cause)),
+  );
+  if (state.session.id !== sessionId || state.history?.some((e) => e.id === entryId))
+    return yield* protocolError("Vibe did not confirm the requested rewind");
+  return history.slice(0, history.indexOf(drop));
+});
+
+export function vibeThreadSnapshot(input: {
+  readonly history: ReadonlyArray<Record<string, unknown>>;
+  readonly time: DateTime.Utc;
   readonly current: OrchestrationV2ProviderThread;
   readonly fallbackThreadId: ThreadId;
   readonly instanceId: ProviderInstanceId;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
-}): Effect.fn.Return<
-  ProviderAdapter.ProviderAdapterThreadSnapshot,
-  ProviderAdapter.ProviderAdapterError
-> {
-  const pages: Array<ReadonlyArray<Record<string, unknown>>> = [];
-  const seen = new Set<string>();
-  let cursor: string | null | undefined;
-  do {
-    const read = yield* input
-      .rpc("session/read", {
-        sessionId: input.nativeSessionId,
-        history: { limit: 500, ...(cursor ? { cursor } : {}) },
-      })
-      .pipe(
-        Effect.flatMap(decodeSessionOpen),
-        Effect.mapError((cause) => protocolError("Could not read Vibe session history", cause)),
-      );
-    if (read.state.session.id !== input.nativeSessionId)
-      return yield* protocolError("Unexpected Vibe session");
-    pages.push(read.state.history ?? []);
-    cursor = read.state.historyBeforeCursor;
-    if (cursor && seen.has(cursor)) return yield* protocolError("Repeated Vibe history cursor");
-    if (cursor) seen.add(cursor);
-  } while (cursor);
-  const history = pages.reverse().flat();
-  const time = yield* DateTime.now;
+}): ProviderAdapter.ProviderAdapterThreadSnapshot {
   return {
     providerThread: input.current,
-    messages: buildSnapshotMessages({
-      history,
-      current: input.current,
-      fallbackThreadId: input.fallbackThreadId,
-      instanceId: input.instanceId,
-      idAllocator: input.idAllocator,
-      time,
-    }),
+    messages: buildSnapshotMessages(input),
     runtimeRequests: input.runtimeRequests,
-    providerPayload: history,
+    providerPayload: input.history,
   };
-});
+}

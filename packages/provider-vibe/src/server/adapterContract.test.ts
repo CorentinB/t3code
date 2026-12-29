@@ -130,7 +130,11 @@ AdapterContract.suite("VibeAdapter", {
             id: turnId,
             sessionId: fake.sessionId(),
             status: "failed",
-            error: { message: "HTTP 402 Payment Required", code: "usage_limit" },
+            error: {
+              message: "Request failed",
+              code: "backend_error",
+              details: { httpStatus: 429 },
+            },
           },
         });
       },
@@ -150,7 +154,7 @@ AdapterContract.suite("VibeAdapter", {
       };
     }),
   hungOpen: {
-    unsupported: "Vibe startup timeout is enforced inside VibeMultiplexHost.openChannel",
+    unsupported: "Vibe startup timeout is enforced inside VibeHost.openChannel",
   },
   steerTurn: () =>
     Effect.gen(function* () {

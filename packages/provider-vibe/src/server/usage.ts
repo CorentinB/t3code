@@ -173,6 +173,16 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
       const startedAt = yield* Clock.currentTimeMillis;
       const since = Math.max(windowStartMs, retentionCutoffMs);
       const scans: Array<ProviderUsageScan> = [];
+      const append = (scan: ProviderUsageScan) => {
+        scans.push({
+          ...scan,
+          files:
+            scan.files?.filter((file) =>
+              file.records.some((record) => record.timestampMs >= since),
+            ) ?? null,
+          ...(fromMemory ? { refreshing: true } : {}),
+        });
+      };
       for (const dir of unifiedDirs) {
         const previous = scansByDir.get(dir);
         const cached = previous && previous.coveredSince <= since ? previous : undefined;
@@ -185,28 +195,23 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
             age >= 0 &&
             age <= maxStaleMs)
         ) {
-          const scan = cached?.scan ?? { dir, files: [] };
-          scans.push({
-            ...scan,
-            files:
-              scan.files?.filter((file) =>
-                file.records.some((record) => record.timestampMs >= since),
-              ) ?? null,
-            ...(fromMemory ? { refreshing: true } : {}),
-          });
+          append(cached?.scan ?? { dir, files: [] });
           continue;
         }
         const remember = (scan: ProviderUsageScan) => {
-          scans.push(scan);
+          append(scan);
           const current = scansByDir.get(dir);
           if (current === previous || !current || current.startedAt <= startedAt)
-            scansByDir.set(dir, { startedAt, coveredSince: since, scan });
+            scansByDir.set(dir, { startedAt, coveredSince: retentionCutoffMs, scan });
         };
         const entries = yield* Effect.result(fs.readDirectory(dir));
         if (Result.isFailure(entries)) {
           if (entries.failure.reason._tag === "NotFound")
             remember({ dir, status: "missing", files: null });
-          else scans.push({ dir, status: "failed", files: null });
+          else {
+            if (scansByDir.get(dir) === previous) scansByDir.delete(dir);
+            scans.push({ dir, status: "failed", files: null });
+          }
           continue;
         }
 
@@ -235,7 +240,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
               }
               if (!listing.value.entry.session.tokenUsage) return;
               const updated = resolveTimestampMs(listing.value, undefined);
-              if (updated !== null && updated < since) return;
+              if (updated !== null && updated < retentionCutoffMs) return;
               const meta = yield* fs.readFileString(path.join(sessionDir, "meta.json")).pipe(
                 Effect.map((text) => Option.getOrUndefined(decodeMetaFile(text))),
                 Effect.orElseSucceed(() => undefined),
@@ -245,7 +250,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
                 listing: listing.value,
                 meta,
               });
-              if (record && record.timestampMs >= since)
+              if (record && record.timestampMs >= retentionCutoffMs)
                 return { path: listingPath, records: [record] };
             }),
           { concurrency: 8 },
