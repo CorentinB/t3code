@@ -29,7 +29,11 @@ const decodeEffectiveConfig = Schema.decodeUnknownEffect(
       ),
       tools: Schema.Record(
         Schema.String,
-        Schema.Struct({ permission: Schema.optional(Schema.String) }),
+        Schema.Struct({
+          permission: Schema.optional(Schema.String),
+          allowlist: Schema.optional(Schema.Array(Schema.Unknown)),
+          allowlist_extra: Schema.optional(Schema.Array(Schema.Unknown)),
+        }),
       ),
     }),
   }),
@@ -134,15 +138,22 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
           protocolError(`Cannot safely use ${mode}. Cannot verify Vibe tool settings.`),
         ),
       );
-      const guarded = ["bash", "git_bash", "powershell"];
-      if (mode !== "auto-accept-edits") guarded.push("write_file", "edit");
-      for (const name of guarded) {
-        // Vibe omits unconfigured tools. These built-ins default to ask.
-        const permission = config.tools[name]?.permission;
-        if (permission !== undefined && permission !== "ask" && permission !== "never")
+      // Vibe keys MCP tools by their configured names, including server aliases.
+      for (const [name, tool] of Object.entries(config.tools)) {
+        if (name === "read_file" || name === "grep" || name === "search") continue;
+        if (mode === "auto-accept-edits" && (name === "write_file" || name === "edit")) continue;
+        const { permission } = tool;
+        if (permission === "never") continue;
+        if (permission !== undefined && permission !== "ask")
           return yield* protocolError(
             `Cannot safely use ${mode}. Check tools.${name}.permission in Vibe.`,
           );
+        for (const field of ["allowlist", "allowlist_extra"] as const) {
+          if (tool[field]?.some((rule) => typeof rule === "string" && /^\*+$/.test(rule.trim())))
+            return yield* protocolError(
+              `Cannot safely use ${mode}. Check tools.${name}.${field} in Vibe.`,
+            );
+        }
       }
     }
     return runtime;

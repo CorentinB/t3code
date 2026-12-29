@@ -193,7 +193,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       let thread: OrchestrationV2ProviderThread | undefined;
       let nativeSessionId: string | undefined;
       let active: ActiveTurn | undefined;
-      let backgroundSubscriber = false;
       let stopping = false;
       let nextBackgroundOrdinal = 1;
       let currentRuntimeMode: RuntimeMode | undefined;
@@ -255,9 +254,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           type: "provider_thread.updated",
           driver: VIBE_DRIVER_KIND,
           providerThread: thread,
-          // A run keeps consuming its background work after turn.terminal. Bypassing
-          // that queue lets older snapshots overwrite a process exit.
-          sessionScoped: !active && !backgroundSubscriber,
+          sessionScoped: !active,
         });
       });
 
@@ -282,7 +279,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         ];
         if (initial || !Equal.equals(thread?.pendingBackgroundTasks, pendingBackgroundTasks))
           yield* updateThread({ pendingBackgroundTasks });
-        if (!pendingBackgroundTasks.length) backgroundSubscriber = false;
         yield* workChanged.open;
       });
 
@@ -297,10 +293,15 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             path)
           : asString(child.id);
         if (!id) return;
-        const previous = children.get(id);
+        const known = children.get(id);
         const state = asRecord(child.status);
         const status = result ? child.outcome : state?.type;
         const running = status === "running" || status === "pending" || status === "blocked";
+        // send_message can reuse a finished child in a later run.
+        const previous =
+          running && !liveChildren.has(id) && active && known?.task.runId !== active.input.runId
+            ? undefined
+            : known;
         // A child can finish before Vibe assigns a history sequence to its callback.
         if (!running && status) {
           for (const cb of pendingCallbacks.values()) {
@@ -319,7 +320,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               : "completed";
         const output =
           asString(child.output) || asString(child.message) || asString(state?.message) || null;
-        const title = asString(child.name) || previous?.task.title || path || null;
+        const title = asString(child.name) || known?.task.title || path || null;
         if (
           previous &&
           previous.task.status === next &&
@@ -330,9 +331,10 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return;
         }
         const now = yield* DateTime.now;
+        const runId = previous ? previous.task.runId : (active?.input.runId ?? null);
         const identity = {
           driver: VIBE_DRIVER_KIND,
-          nativeItemId: `${options.instanceId}:${nativeSessionId}:child:${id}`,
+          nativeItemId: `${options.instanceId}:${nativeSessionId}:child:${id}:${runId}`,
         };
         const owner = previous ?? {
           ordinal: active ? active.nextOrdinal++ : nextBackgroundOrdinal++,
@@ -341,7 +343,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         const task: OrchestrationV2Subagent = {
           id: idAllocator.derive.nodeFromProviderItem(identity),
           threadId: thread.appThreadId ?? input.threadId,
-          runId: previous ? previous.task.runId : (active?.input.runId ?? null),
+          runId,
           parentNodeId:
             previous?.task.parentNodeId ??
             active?.input.rootNodeId ??
@@ -359,18 +361,15 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           nativeTaskRef: nativeRef(id),
           prompt: "",
           title,
-          model: asString(asRecord(child.model)?.displayName) ?? previous?.task.model ?? null,
+          model: asString(asRecord(child.model)?.displayName) ?? known?.task.model ?? null,
           status: next,
           result: output,
-          startedAt: previous?.task.startedAt ?? entryTime(child.createdAt, now),
+          startedAt: previous?.task.startedAt ?? (known ? now : entryTime(child.createdAt, now)),
           completedAt: running ? null : now,
           updatedAt: now,
         };
-        // A result can follow the idle notification that released its run subscriber.
-        const sessionScoped =
-          task.runId === null ||
-          (result && !liveChildren.has(id) && task.runId !== active?.input.runId);
-        children.set(id, { ...owner, task, path: path ?? previous?.path });
+        const sessionScoped = runId !== active?.input.runId;
+        children.set(id, { ...owner, task, path: path ?? known?.path });
         if (running) liveChildren.add(id);
         else liveChildren.delete(id);
         yield* emit({
@@ -747,11 +746,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           detail ?? null,
         );
         const childTurnsContinue = disposition === "reusable" && liveChildren.size > 0;
-        backgroundSubscriber =
-          childTurnsContinue ||
-          (disposition === "reusable" &&
-            (status === "completed" || status === "failed") &&
-            processes.size > 0);
         active = undefined;
 
         if (status === "failed") {
@@ -1256,8 +1250,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           (!requestedId || requestedId === nativeSessionId) &&
           thread.appThreadId === args.threadId
         ) {
-          if (!active && resume) backgroundSubscriber = false;
-          if (!restartLoad)
+          if (!restartLoad && !resume)
             yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy.runtimeMode);
           return thread;
         }
@@ -1297,9 +1290,12 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* protocolError("The Vibe session already has an active turn");
         }
         nativeSessionId = opened.state.session.id;
-        backgroundSubscriber = false;
         injectedInstructions = undefined;
+        currentRuntimeMode = undefined;
         yield* Effect.gen(function* () {
+          // A configuration refusal must fail the next prompt, not cause T3 to
+          // replace a healthy session. A live continuation needs checking now.
+          if (requestedId && resume && !running && !resume.restartContinuationRunId) return;
           yield* verifyRuntime(opened.state.session.id, args.runtimePolicy.runtimeMode);
           if (requestedId) return;
           if (selectionDiffers(modelAlias, reasoningEffort)) {
@@ -1376,7 +1372,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             Effect.onError(() => abandonSession("Failed to interrupt the previous Vibe turn")),
           );
         }
-        if (requestedId && !restartLoad) {
+        if (requestedId && !restartLoad && !resume) {
           yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy.runtimeMode);
         }
 
@@ -1520,7 +1516,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           });
         }
         // Ownership changes before Vibe accepts the prompt, including on refusal.
-        backgroundSubscriber = false;
         if (thread) thread = { ...thread, lastRunOrdinal: turnInput.runOrdinal };
         if (restartLoad) {
           if (restartLoad.runId !== turnInput.runId || restartLoad.sessionId !== nativeSessionId) {
@@ -1729,6 +1724,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return session;
         },
         reportsSteerAcceptance: true,
+        sessionOwnsBackgroundWork: true,
         backgroundTasksEndWithProcess: true,
         hasPendingBackgroundWork: Effect.sync(
           () => processes.size > 0 || liveChildren.size > 0 || pendingCallbacks.size > 0,
@@ -2015,7 +2011,10 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             stopping = true;
             yield* Effect.gen(function* () {
               yield* stopAll(stopTurn);
-              yield* refreshChildProcesses(children.keys());
+              // Discovery of commands missed in notifications is best effort.
+              yield* refreshChildProcesses(children.keys()).pipe(
+                Effect.timeoutOption(Math.min(2_000, interruptTimeoutMs / 2)),
+              );
               if (liveChildren.size || processes.size || pendingCallbacks.size)
                 yield* stopAll(Effect.void);
             }).pipe(

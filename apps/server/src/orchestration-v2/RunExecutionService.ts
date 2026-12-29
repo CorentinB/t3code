@@ -972,6 +972,7 @@ export const layer: Layer.Layer<
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
           readonly unlessInterruptRequested?: boolean;
+          readonly keepStoredBackgroundTasks?: boolean;
         };
       }) {
         const completedAt = input.completedAt ?? (yield* DateTime.now);
@@ -1310,6 +1311,7 @@ export const layer: Layer.Layer<
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
+            keepStoredBackgroundTasks: input.writeIfRunCurrent.keepStoredBackgroundTasks === true,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
                   unlessInterruptRequested: {
@@ -1545,6 +1547,7 @@ export const layer: Layer.Layer<
                       input.attempt.providerTurnId,
                     )
                   : undefined,
+                input.session.sessionOwnsBackgroundWork ? input.run.ordinal : undefined,
               );
         const inheritedBackgroundTurnItems = yield* (
           input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
@@ -2039,6 +2042,7 @@ export const layer: Layer.Layer<
             .pipe(Effect.catchCause(() => Effect.succeed(false)));
         });
         const shouldStopProviderEventIngestion = Effect.gen(function* () {
+          if (input.session.sessionOwnsBackgroundWork) return yield* Ref.get(rootTerminalSeen);
           if (!(yield* agentTurnsSettled)) {
             return false;
           }
@@ -3103,6 +3107,8 @@ export const layer: Layer.Layer<
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",
+                            keepStoredBackgroundTasks:
+                              input.session.sessionOwnsBackgroundWork === true,
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(

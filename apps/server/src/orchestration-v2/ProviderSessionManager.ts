@@ -438,6 +438,7 @@ interface IdleThreadUnload {
 }
 
 interface SessionSubscriber {
+  readonly terminal?: { readonly ordinal: number; readonly drained: Deferred.Deferred<void> };
   readonly queue: Queue.Queue<ProviderSessionEventSignal, Cause.Done>;
   readonly accept: ((event: ProviderAdapter.ProviderAdapterEvent) => boolean) | undefined;
 }
@@ -1108,8 +1109,13 @@ export const layerWithOptions = (
         event: ProviderAdapter.ProviderAdapterEvent,
       ) {
         const signal = { type: "event", event } as const;
-        for (const { queue, accept } of (yield* Ref.get(subscribers)).values()) {
-          if (accept === undefined || accept(event)) yield* Queue.offer(queue, signal);
+        for (const { queue, accept, terminal } of (yield* Ref.get(subscribers)).values()) {
+          if (accept !== undefined && !accept(event)) continue;
+          yield* Queue.offer(queue, signal);
+          // A session-scoped write bypasses the run queue. Hand it back only after
+          // the run has committed its last snapshot, even for an interrupted turn.
+          if (terminal && event.type === "turn.terminal" && event.runOrdinal === terminal.ordinal)
+            yield* Deferred.await(terminal.drained);
         }
       });
 
@@ -3092,12 +3098,17 @@ export const layerWithOptions = (
         function* (
           subscribers: LiveSessionEntry["eventSubscribers"],
           accept?: SessionSubscriber["accept"],
+          untilRunOrdinal?: number,
         ): Effect.fn.Return<ProviderAdapter.ProviderAdapterEventSubscription> {
           const queue = yield* Queue.unbounded<ProviderSessionEventSignal, Cause.Done>();
+          const terminal =
+            untilRunOrdinal === undefined
+              ? undefined
+              : { ordinal: untilRunOrdinal, drained: yield* Deferred.make<void>() };
           const subscriberId = yield* Ref.getAndUpdate(nextSubscriberId, (value) => value + 1);
           yield* Ref.update(subscribers, (current) => {
             const updated = new Map(current);
-            updated.set(subscriberId, { queue, accept });
+            updated.set(subscriberId, { queue, accept, ...(terminal ? { terminal } : {}) });
             return updated;
           });
           const close = Ref.modify(subscribers, (current) => {
@@ -3113,6 +3124,7 @@ export const layerWithOptions = (
                 ? Queue.clear(queue).pipe(Effect.andThen(Queue.end(queue)), Effect.asVoid)
                 : Effect.void,
             ),
+            Effect.ensuring(terminal ? Deferred.succeed(terminal.drained, undefined) : Effect.void),
             // Detached so the consumer's run failure is not ordered behind release cleanup.
             Effect.andThen(
               Effect.suspend(() => {
@@ -3152,8 +3164,8 @@ export const layerWithOptions = (
             next.delete(prepared.nativeThreadId);
             return next;
           });
-        const subscribeEvents = (accept?: SessionSubscriber["accept"]) =>
-          makeEventSubscription(eventSubscribers, accept);
+        const subscribeEvents = (accept?: SessionSubscriber["accept"], untilRunOrdinal?: number) =>
+          makeEventSubscription(eventSubscribers, accept, untilRunOrdinal);
         const turnMetrics = (operation: string, model?: string) =>
           withMetrics({
             counter: providerTurnsTotal,

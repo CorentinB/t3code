@@ -224,13 +224,9 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   )
     return yield* protocolError("Could not identify the Vibe turn to rewind");
   // Vibe 3.2.9 can confirm the cut but omit retained messages from the next model request.
-  if (
-    kept &&
-    history.slice(dropIndex).filter((entry) => vibeCompactionStatus(entry) === "completed").length >
-      1
-  )
+  if (history.some((entry, i) => i >= dropIndex && vibeCompactionStatus(entry) === "completed"))
     return yield* protocolError(
-      "Vibe cannot preserve context across multiple compactions. Rewind to a more recent turn.",
+      "Vibe cannot preserve context across a compaction. Rewind to a more recent turn or start a new thread.",
     );
   const { state } = yield* rpc("session/rewind", {
     sessionId,

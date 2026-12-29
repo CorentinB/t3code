@@ -16,7 +16,7 @@ import {
   runReplayFixture,
   type ReplayFixtureCase,
 } from "../testkit/ProviderReplayFixtures.ts";
-import { projectionFor } from "../testkit/fixtures/shared.ts";
+import { projectionFor, type OrchestratorFixtureInput } from "../testkit/fixtures/shared.ts";
 
 const notification = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -26,7 +26,7 @@ const notification = Schema.decodeUnknownSync(
   }),
 );
 
-const replay = (input: ReplayFixtureCase) =>
+const replay = (input: ReplayFixtureCase, options?: Parameters<typeof makeFakeVibeHost>[0]) =>
   runReplayFixture({
     ...input,
     harness: {
@@ -62,6 +62,7 @@ const replay = (input: ReplayFixtureCase) =>
                   return { results: [{ sessionId: "child", outcome: "interrupted" }] };
                 if (method === "session/subagents/wait") return { settled: true };
               },
+              ...options,
             });
             return [yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host })];
           }),
@@ -75,8 +76,113 @@ const replay = (input: ReplayFixtureCase) =>
     },
   }).pipe(Effect.provide(NodeCrypto.layerSecureRandom));
 
+function runWithFakeSession(
+  input: OrchestratorFixtureInput,
+  options: Parameters<typeof makeFakeVibeHost>[0],
+  check: (projection: ReturnType<typeof projectionFor>) => void,
+) {
+  const fixture = findReplayFixture("simple")!;
+  const driver = fixture.providers.find((p) => p.driver === "vibe")!;
+  return replay(
+    {
+      fixtureName: fixture.name,
+      buildInput: () => input,
+      transformTranscript: (transcript) => ({ ...transcript, entries: [] }),
+      driver: {
+        ...driver,
+        assertOutput: (result, transcript) => check(projectionFor(result, transcript.scenario)),
+      },
+    },
+    options,
+  );
+}
+
 describe("Vibe replay fixtures", () => {
   itRunsReplayFixtures("vibe", replay);
+
+  it.effect("keeps the original session after a cold resume with a conflicting tool rule", () => {
+    let blocked = false;
+    const sentTo: string[] = [];
+    return runWithFakeSession(
+      {
+        runtimeMode: "approval-required",
+        steps: [
+          { type: "message", text: "First" },
+          { type: "advance_clock", duration: "31 minutes", releasesProviderSession: true },
+          { type: "message", text: "Blocked" },
+          { type: "await_run_status", targetRunIndex: 2, status: "failed" },
+          { type: "message", text: "Retry" },
+        ],
+      },
+      {
+        autoReply: true,
+        onRequest: ({ method, fake }) => {
+          if (method === "session/resume") blocked = true;
+          if (method === "config/effective/read" && blocked) {
+            blocked = false;
+            return { config: { tools: { bash: { permission: "always" } } } };
+          }
+          if (method === "turn/start") sentTo.push(fake.sessionId());
+        },
+      },
+      ({ runs, providerThreads }) => {
+        assert.deepEqual(
+          runs.map((r) => r.status),
+          ["completed", "failed", "completed"],
+        );
+        assert.lengthOf(providerThreads, 1);
+        assert.deepEqual(sentTo, ["vibe-test-session-1", "vibe-test-session-1"]);
+      },
+    );
+  });
+
+  it.effect("keeps each late result on the run that used the child", () =>
+    runWithFakeSession(
+      {
+        steps: [
+          { type: "message", text: "Review" },
+          { type: "message", text: "Retry" },
+        ],
+      },
+      {
+        onTurnStart: ({ fake, turnId }) => {
+          const sessionId = fake.sessionId();
+          const update = (type: string) =>
+            fake.emitNotification("session/childSessionUpdated", {
+              sessionId,
+              childSession: { id: "child", status: { type } },
+            });
+          update("running");
+          fake.emitTextTurn(turnId, "Done");
+          update("idle");
+          fake.emitNotification("history/entryAdded", {
+            sessionId,
+            entry: {
+              id: `result-${turnId}`,
+              type: "agent_result",
+              childSessionId: "child",
+              outcome: "failed",
+              output: turnId,
+            },
+          });
+        },
+      },
+      ({ runs, subagents, providerThreads }) => {
+        assert.lengthOf(subagents, 2);
+        assert.deepEqual(
+          runs.map((run) => {
+            const child = subagents.find((s) => s.runId === run.id);
+            return [child?.status, child?.result];
+          }),
+          [
+            ["failed", "vibe-test-turn-1"],
+            ["failed", "vibe-test-turn-2"],
+          ],
+        );
+        assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);
+      },
+    ),
+  );
 
   it.effect("keeps a command and a subagent visible and stoppable after the reply", () => {
     const fixture = findReplayFixture("simple")!;

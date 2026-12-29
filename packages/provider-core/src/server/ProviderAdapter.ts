@@ -933,7 +933,10 @@ export interface ProviderAdapterSessionRuntime {
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: (
     accept?: (event: ProviderAdapterEvent) => boolean,
+    untilRunOrdinal?: number,
   ) => Effect.Effect<ProviderAdapterEventSubscription>;
+  /** A single-thread session reports all work after turn.terminal through session-scoped events. */
+  readonly sessionOwnsBackgroundWork?: true;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   /**
    * Whether the process holds hooks of a skill, which a resume does not restore. Only the idle

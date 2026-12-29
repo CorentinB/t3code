@@ -182,6 +182,8 @@ export interface EventSinkV2Shape {
      * added or dropped is applied to the stored roster; without it the stored roster stays.
      */
     readonly loadedFromBackgroundTasks?: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
+    /** A refused start did not take ownership of the session's background work. */
+    readonly keepStoredBackgroundTasks?: boolean;
     /** Like writeWithEffects' keepStoredContextUsage. */
     readonly keepStoredContextUsage?: boolean;
     /** Leaves out each provider-turn.updated whose stored turn has already ended. */
@@ -1131,7 +1133,7 @@ const layerBase: Layer.Layer<
                   )
                 : input.events;
             const events =
-              input.expectedStatus === "starting"
+              input.expectedStatus === "starting" || input.keepStoredBackgroundTasks === true
                 ? yield* Effect.forEach(requested, (event) =>
                     keepStoredBackgroundTasks(event, input.loadedFromBackgroundTasks),
                   )

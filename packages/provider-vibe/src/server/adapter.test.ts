@@ -61,6 +61,16 @@ describe("VibeAdapter", () => {
           ],
           ["config/effective/read", { config: { tools: { git_bash: { permission: "always" } } } }],
           ["config/effective/read", { config: { tools: { edit: { permission: "always" } } } }],
+          ["config/effective/read", { config: { tools: { bash: { allowlist: ["*"] } } } }],
+          [
+            "config/effective/read",
+            { config: { tools: { powershell: { allowlist_extra: ["*"] } } } },
+          ],
+          ["config/effective/read", { config: { tools: { web_fetch: { permission: "always" } } } }],
+          [
+            "config/effective/read",
+            { config: { tools: { "my-server_create": { permission: "always" } } } },
+          ],
           ["config/effective/read", { config: {} }],
         ] as const) {
           const { host, fake } = yield* makeFakeVibeHost({
@@ -267,13 +277,14 @@ describe("VibeAdapter", () => {
             kind: "compaction",
             generationStatus: "completed",
           };
-          history.push({ ...checkpoint, id: "c1" }, { ...checkpoint, id: "c2" });
+          history.push({ ...checkpoint, id: "c1" });
           const unsafe = yield* Effect.result(thread.rollback(target));
           assert.equal(unsafe._tag, "Failure");
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback())));
           assert.deepEqual(cuts, []);
           history[history.length - 1] = {
             ...checkpoint,
-            id: "c2",
+            id: "c1",
             details: { error: { code: "interrupted" } },
           };
           const kept = yield* thread.rollback(target);
@@ -849,7 +860,7 @@ describe("VibeAdapter", () => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("resumes on the selected model without replaying a lost request", () =>
+  it.effect("applies the selected model before using a resumed thread", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const { host, fake } = yield* makeFakeVibeHost();
@@ -860,9 +871,10 @@ describe("VibeAdapter", () => {
         const first = yield* AdapterHarness.open(adapter, { model: "test-model" });
         const thread = yield* first.ensureThread();
         const next = yield* AdapterHarness.open(adapter, { model: "other-model" });
-        yield* next.session.resumeThread({
+        const resumed = yield* next.session.resumeThread({
           providerThread: thread.currentProviderThread(),
         });
+        yield* next.ensureThread({ existingProviderThread: resumed });
         assert.deepInclude(fake.requests.find((r) => r.method === "config/model/write")?.params, {
           modelAlias: "other-model",
           sessionOnly: true,
