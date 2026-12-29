@@ -214,6 +214,24 @@ export function projectHistoryEntryEvents(input: {
   const isCompleted = asString(entry.generationStatus) === "completed";
   const events: ProviderAdapter.ProviderAdapterEvent[] = [];
 
+  if (type === "checkpoint" && entry.kind === "compaction") {
+    const status = input.forcedStatus ?? (isCompleted ? "completed" : "running");
+    events.push({
+      type: "turn_item.updated",
+      driver: VIBE_DRIVER_KIND,
+      turnItem: {
+        ...base,
+        type: "compaction",
+        driver: VIBE_DRIVER_KIND,
+        nodeId: rootNodeId,
+        status,
+        title: null,
+        completedAt: status === "running" ? null : time,
+      },
+    });
+    return events;
+  }
+
   if (type === "message" && asString(entry.role) === "assistant") {
     const discarded = discardedMessageStatus(entry);
     const text = discarded === "cancelled" ? "" : extractMessageText(entry);

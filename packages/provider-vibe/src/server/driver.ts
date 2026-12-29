@@ -141,11 +141,9 @@ export const VibeDriver: ProviderDriver<
       ),
     );
 
-    const modelCatalog = snapshot.getSnapshot.pipe(Effect.map((current) => current.models));
     const orchestrationAdapter = yield* makeVibeAdapter({
       instanceId,
       host: stdioHost,
-      modelCatalog,
       getContextWindow: (model) => contextWindows.get(model),
     });
     return {

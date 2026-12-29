@@ -251,7 +251,13 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                     return Effect.succeed({ state: makeState(currentSessionId) });
                   }
                   case "session/read":
-                    return Effect.succeed({ state: makeState(currentSessionId) });
+                    return Effect.succeed({
+                      state: {
+                        ...makeState(String(params.sessionId)),
+                        ...(params.history === null ? { history: null } : {}),
+                        ...(params.turns === null ? { turns: null } : {}),
+                      },
+                    });
                   case "session/stop":
                     return Effect.succeed({ closed: true });
                   case "session/rename":
