@@ -119,6 +119,7 @@ export const VibeDriver: ProviderDriver<
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
         makePendingVibeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
+      refreshOnInterval: (snapshot) => snapshot.status !== "ready",
       checkProvider: checkVibeProviderStatus(effectiveConfig, multiplexHost, {
         onCatalogDiscovered: (catalog) =>
           Effect.sync(() => {

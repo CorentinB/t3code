@@ -14,7 +14,7 @@ Existing Vibe threads configured through [ACP](./providers-acp.md) keep using AC
 
 ## Working in a thread
 
-**Supervised** uses Vibe's `ask` policy. **Auto-accept edits** uses `accept-edits`. **Full access** uses `auto-approve`. T3 Code checks the active policy before sending a prompt. If the check fails, choose a supported mode and retry.
+**Supervised** uses Vibe's `ask` policy. **Auto-accept edits** uses `accept-edits`. **Auto** is available when the server offers `smart-approve`. **Full access** uses `auto-approve`. T3 Code checks the active policy before sending a prompt. If the check fails, choose a supported mode and retry.
 
 Copying a thread starts a new Vibe session with the conversation context. Native rewind and manual compaction are unavailable. Use T3 Code for scheduling and goals.
 

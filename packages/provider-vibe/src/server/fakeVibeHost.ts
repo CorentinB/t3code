@@ -3,17 +3,15 @@ import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
 import type { VibeSettings } from "../settings.ts";
 import {
+  isVibeMultiplexError,
   VibeMultiplexError,
   type VibeChannel,
   type VibeMultiplexHost,
   type VibeNotification,
   type VibeServerRequest,
 } from "./multiplexHost.ts";
-
-const isVibeMultiplexError = Schema.is(VibeMultiplexError);
 
 export const VIBE_DRIVER = ProviderDriverKind.make("vibe");
 

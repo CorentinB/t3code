@@ -42,6 +42,7 @@ export class VibeMultiplexError extends Schema.TaggedError<VibeMultiplexError>()
     operation: Schema.String,
     detail: Schema.String,
     code: Schema.optional(Schema.String),
+    rejected: Schema.optional(Schema.Boolean),
     data: Schema.optional(Schema.Unknown),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -51,7 +52,7 @@ export class VibeMultiplexError extends Schema.TaggedError<VibeMultiplexError>()
   }
 }
 
-const isVibeMultiplexError = Schema.is(VibeMultiplexError);
+export const isVibeMultiplexError = Schema.is(VibeMultiplexError);
 const decodeInitializeResult = Schema.decodeUnknownOption(VibeInitializeResultSchema);
 const decodeJsonLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
@@ -132,6 +133,7 @@ interface InternalChannelState {
 
 interface LiveDaemon {
   readonly key: string;
+  retired: boolean;
   readonly daemonScope: Scope.Closeable;
   readonly outgoing: Queue.Queue<Uint8Array, VibeMultiplexError>;
   readonly channels: Map<string, InternalChannelState>;
@@ -189,10 +191,7 @@ const terminateProcessGroup = Effect.fn("VibeMultiplexHost.terminateProcessGroup
   sendSignal("SIGKILL");
 });
 
-/**
- * Keeps one long-lived `vibe-app-server --multiplex` child process per provider instance and
- * multiplexes isolated JSON-RPC channels across concurrent sessions, status probes without paying Python cold-start overhead on every thread.
- */
+/** Share Python startup across sessions with the same workspace credentials. */
 export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function* (
   options: VibeMultiplexHostOptions,
 ) {
@@ -204,7 +203,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
   const idleTimeoutMs = options.daemonIdleTimeoutMs ?? DEFAULT_DAEMON_IDLE_TIMEOUT_MS;
   const clientInfo = { name: "t3-code", version: "0.1.0" };
   const agentScope = yield* AgentScope;
-  const daemons = new Map<string, LiveDaemon>();
+  const daemons = new Set<LiveDaemon>();
   let disposed = false;
 
   const failChannel = (ch: InternalChannelState, reason: Error) => {
@@ -235,7 +234,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
       live.idleFiber = null;
       yield* Fiber.interrupt(fiber).pipe(Effect.forkIn(hostScope));
     }
-    if (daemons.get(live.key) === live) daemons.delete(live.key);
+    daemons.delete(live);
     if (!live.exited) {
       live.exited = true;
       live.exitReason = reason;
@@ -256,9 +255,9 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
     yield* Scope.close(live.daemonScope, Exit.void).pipe(Effect.ignore);
   });
 
-  const scheduleIdleShutdown = Effect.fnUntraced(function* (live: LiveDaemon) {
+  const scheduleIdleShutdown = Effect.fnUntraced(function* (live: LiveDaemon, failedOpen = false) {
     if (live.exited || live.channels.size > 0) return;
-    if (daemons.get(live.key) !== live) {
+    if (failedOpen || live.retired) {
       return yield* stopDaemon(live, new Error("Vibe process retired"));
     }
     if (idleTimeoutMs <= 0) return;
@@ -271,7 +270,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
         spawnLock.withPermits(1)(
           Effect.suspend(() => {
             live.idleFiber = null;
-            if (live.channels.size === 0 && daemons.get(live.key) === live) {
+            if (!live.exited && live.channels.size === 0) {
               return stopDaemon(live, new Error("vibe-app-server idle timeout elapsed"));
             }
             return Effect.void;
@@ -280,7 +279,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
       ),
       Effect.forkIn(hostScope),
     );
-  });
+  }, spawnLock.withPermits(1));
 
   const enqueueFrame = (
     live: LiveDaemon,
@@ -412,6 +411,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
           Exit.fail(
             new VibeMultiplexError({
               operation: pending.method,
+              rejected: true,
               detail: asString(errObj.message) ?? `vibe-app-server RPC error on ${pending.method}`,
               ...(errObj.code !== undefined ? { code: String(errObj.code) } : {}),
               ...(errObj.data !== undefined ? { data: errObj.data } : {}),
@@ -455,8 +455,9 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
       });
     }
     const key = ProviderAdapter.runtimePolicyEnvironmentKey(policy);
-    const daemon = daemons.get(key);
-    if (daemon && !daemon.exited) return daemon;
+    for (const daemon of daemons) {
+      if (daemon.key === key && !daemon.retired && !daemon.exited) return daemon;
+    }
     const environment = {
       ...options.environment,
       ...ProviderAdapter.runtimePolicyEnvironment(policy),
@@ -527,6 +528,7 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
 
       const live: LiveDaemon = {
         key,
+        retired: false,
         daemonScope,
         outgoing,
         channels: new Map(),
@@ -614,21 +616,25 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
         detail: "Mistral Vibe multiplex host was shut down during startup",
       });
     }
-    daemons.set(key, live);
+    daemons.add(live);
     return live;
   });
 
   const closeChannel = Effect.fn("VibeMultiplexHost.closeChannel")(function* (
     live: LiveDaemon,
     state: InternalChannelState,
+    failedOpen = false,
   ) {
-    if (state.closed) return;
+    if (state.closed) {
+      if (failedOpen) yield* scheduleIdleShutdown(live, true);
+      return;
+    }
     live.channels.delete(state.channelId);
     failChannel(state, new Error("Channel closed"));
     if (!live.exited) {
       yield* enqueueFrame(live, state.channelId, null).pipe(Effect.ignore);
     }
-    yield* scheduleIdleShutdown(live);
+    yield* scheduleIdleShutdown(live, failedOpen);
   });
 
   const openChannel = Effect.fn("VibeMultiplexHost.openChannel")(function* (
@@ -752,11 +758,10 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
       return {
         channelId,
         initializeResult,
-        retireProcess: spawnLock.withPermits(1)(
-          Effect.sync(() => {
-            if (daemons.get(live.key) === live) daemons.delete(live.key);
-          }),
-        ),
+        retireProcess: Effect.gen(function* () {
+          live.retired = true;
+          yield* scheduleIdleShutdown(live);
+        }),
         request,
         respond,
         onNotification: (handler) => {
@@ -772,18 +777,19 @@ export const makeVibeMultiplexHost = Effect.fn("makeVibeMultiplexHost")(function
           };
         },
         onClose: (handler) => {
-          state.closeHandlers.add(handler);
+          if (state.closed) handler(live.exitReason ?? new Error("Vibe channel closed"));
+          else state.closeHandlers.add(handler);
           return () => {
             state.closeHandlers.delete(handler);
           };
         },
       } satisfies VibeChannel;
-    }).pipe(Effect.onError(() => closeChannel(live, state)));
+    }).pipe(Effect.onError(() => closeChannel(live, state, true)));
   });
 
   const shutdown = Effect.gen(function* () {
     disposed = true;
-    for (const daemon of daemons.values()) {
+    for (const daemon of daemons) {
       yield* stopDaemon(daemon, new Error("Mistral Vibe multiplex host shut down"));
     }
   });

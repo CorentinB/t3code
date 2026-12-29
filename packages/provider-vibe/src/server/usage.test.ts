@@ -61,12 +61,14 @@ describe("provider-vibe usage", () => {
         );
 
         const empty = path.join(path.dirname(sessionDir), "unused");
+        yield* fs.makeDirectory(path.join(path.dirname(sessionDir), "still-starting"));
+        yield* fs.writeFileString(path.join(path.dirname(sessionDir), "index"), "");
         yield* fs.makeDirectory(empty);
         yield* fs.writeFileString(
           path.join(empty, "listing-summary.json"),
           JSON.stringify({ entry: { session: { tokenUsage: null } } }),
         );
-        const scan = vibeUsageReader.scan({
+        const input = {
           instances: ["vibe", "other"].map((id) => ({
             instanceId: ProviderInstanceId.make(id),
             config: ENABLED_VIBE_SETTINGS,
@@ -77,8 +79,8 @@ describe("provider-vibe usage", () => {
           windowStartMs: 0,
           retentionCutoffMs: 1_700_000_000_000,
           awaitRefresh: true,
-        });
-        const scans = yield* scan;
+        };
+        const scans = yield* vibeUsageReader.scan(input);
         assert.strictEqual(scans.length, 1);
         assert.strictEqual(scans[0]?.status, "ok");
         assert.strictEqual(scans[0]?.files?.length, 1);
@@ -86,7 +88,11 @@ describe("provider-vibe usage", () => {
         const other = path.join(path.dirname(sessionDir), "partial");
         yield* fs.makeDirectory(other);
         yield* fs.writeFileString(path.join(other, "listing-summary.json"), "{");
-        const partial = yield* scan;
+        const cached = yield* vibeUsageReader.scan({ ...input, fromMemory: true });
+        assert.isTrue(cached[0]?.refreshing);
+        assert.equal(cached[0]?.status, "ok");
+        assert.deepEqual(cached[0]?.files, scans[0]?.files);
+        const partial = yield* vibeUsageReader.scan(input);
         assert.strictEqual(partial[0]?.status, "partial");
         assert.strictEqual(partial[0]?.files?.length, 1);
       }),

@@ -130,7 +130,7 @@ AdapterContract.suite("VibeAdapter", {
             id: turnId,
             sessionId: fake.sessionId(),
             status: "failed",
-            error: { message: "HTTP 429 quota exceeded", category: "rate_limited" },
+            error: { message: "HTTP 402 Payment Required", code: "usage_limit" },
           },
         });
       },

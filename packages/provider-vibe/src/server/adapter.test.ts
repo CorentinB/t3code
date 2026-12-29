@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 
-import { makeVibeMultiplexHost } from "./multiplexHost.ts";
+import { makeVibeMultiplexHost, VibeMultiplexError } from "./multiplexHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
 import { buildVibeContentBlocks } from "./sessionOperations.ts";
 import { makeVibeAdapter } from "./adapter.ts";
@@ -173,26 +173,66 @@ describe("VibeAdapter", () => {
         Effect.gen(function* () {
           const sessionId = "vibe-test-session-1";
           const nativeId = "vibe-test-turn-1";
+          const entry = {
+            id: "answer",
+            sessionId,
+            turnId: nativeId,
+            type: "message",
+            role: "assistant",
+            generationStatus: "in_progress",
+            content: [{ type: "text", text: "Recovered" }],
+          };
           const { host, fake } = yield* makeFakeVibeHost({
+            onTurnStart: ({ turnId, fake }) => {
+              if (turnId !== nativeId) return fake.emitTextTurn(turnId, "New answer");
+              fake.emitNotification("history/entryAdded", { sessionId, turnId, entry });
+            },
             onRequest: ({ method, fake }) => {
               if (method !== "session/resume") return;
-              fake.emitTextTurn(nativeId, "Recovered answer");
+              fake.emitNotification("history/entryUpdated", {
+                sessionId,
+                turnId: nativeId,
+                entryId: entry.id,
+                patch: [
+                  { op: "append", path: "/content/0/text", value: " answer" },
+                  { op: "replace", path: "/generationStatus", value: "completed" },
+                ],
+              });
+              fake.emitNotification("turn/completed", {
+                sessionId,
+                turn: { sessionId, id: nativeId, status: "completed" },
+              });
               return {
                 state: {
                   session: { id: sessionId, status: { type: "running", activeTurnId: nativeId } },
                   turns: [{ sessionId, id: nativeId, status: "in_progress" }],
+                  history: [
+                    {
+                      id: "cmd",
+                      sessionId,
+                      turnId: nativeId,
+                      type: "effect",
+                      generationStatus: "completed",
+                      detail: { kind: "shell", input: { command: "echo hello" } },
+                      state: { status: "completed", outputText: "hello" },
+                    },
+                    entry,
+                  ],
                 },
               };
             },
           });
           const adapter = yield* makeVibeAdapter({
             instanceId: ProviderInstanceId.make("vibe-native"),
-
             host,
           });
           const old = yield* AdapterHarness.open(adapter, { model: "test-model" });
           const thread = yield* old.ensureThread();
-          const original = yield* thread.turn("Do this once");
+          const original = yield* thread.startTurn("Do this once");
+          const before = yield* old.awaitEventOf("message.updated", (e) => e.message.streaming);
+          const first = yield* original.awaitStarted();
+          yield* fake.disconnect();
+          yield* original.awaitTerminal();
           const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
           const restart = RunId.make("resume-run");
           const resumed = yield* next.session.resumeThread({
@@ -204,7 +244,7 @@ describe("VibeAdapter", () => {
           const turn = yield* restored.startTurn("Continue", {
             runId: restart,
             runOrdinal: 2,
-            restartContinuationOfRunId: original.turn.runId,
+            restartContinuationOfRunId: original.runId,
           });
           assert.lengthOf(
             fake.requests.filter((r) => r.method === "turn/start"),
@@ -216,9 +256,17 @@ describe("VibeAdapter", () => {
           );
           const started = yield* turn.awaitStarted();
           assert.equal(started.nativeTurnRef?.nativeId, nativeId);
-          assert.notEqual(started.id, original.terminal.providerTurnId);
+          assert.notEqual(started.id, first.id);
           assert.equal((yield* turn.awaitTerminal()).status, "completed");
           assert.equal(next.assistantText(turn), "Recovered answer");
+          assert.equal(next.eventsOf("message.updated").at(-1)?.message.id, before.message.id);
+          assert.isTrue(
+            next
+              .eventsOf("turn_item.updated")
+              .some(
+                (e) => e.turnItem.type === "command_execution" && e.turnItem.status === "completed",
+              ),
+          );
           assert.lengthOf(next.terminals(), 1);
           assert.equal((yield* restored.turn("New work")).terminal.status, "completed");
           assert.lengthOf(
@@ -264,7 +312,6 @@ describe("VibeAdapter", () => {
         });
         const adapter = yield* makeVibeAdapter({
           instanceId: ProviderInstanceId.make("vibe-native"),
-
           host,
         });
         const original = yield* AdapterHarness.open(adapter, { model: "test-model" });
@@ -316,7 +363,6 @@ describe("VibeAdapter", () => {
           });
           const adapter = yield* makeVibeAdapter({
             instanceId: ProviderInstanceId.make("vibe-native"),
-
             host,
           });
           const original = yield* AdapterHarness.open(adapter, { model: "test-model" });
@@ -339,6 +385,40 @@ describe("VibeAdapter", () => {
           );
         }),
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("stops a session when Vibe starts work but its turn/start response is lost", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host, fake } = yield* makeFakeVibeHost({
+          onRequest: ({ method, fake }) => {
+            if (method !== "turn/start") return;
+            const sessionId = fake.sessionId();
+            fake.emitNotification("turn/started", {
+              sessionId,
+              turn: { sessionId, id: "lost", status: "in_progress" },
+            });
+            return new VibeMultiplexError({
+              operation: method,
+              detail: "No response",
+              code: "timeout",
+            });
+          },
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("work"))));
+        assert.deepEqual(fake.requests.at(-1), {
+          method: "session/stop",
+          params: { sessionId: fake.sessionId() },
+        });
+        assert.isTrue(Exit.isFailure(yield* client.awaitStreamExit()));
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.effect("ends the event stream when an idle daemon exits so the session can reopen", () =>
@@ -392,7 +472,6 @@ describe("VibeAdapter", () => {
         const { host, fake } = yield* makeFakeVibeHost();
         const adapter = yield* makeVibeAdapter({
           instanceId: ProviderInstanceId.make("vibe-native"),
-
           host,
         });
         const first = yield* AdapterHarness.open(adapter, { model: "test-model" });
@@ -415,6 +494,40 @@ describe("VibeAdapter", () => {
         }
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "starts a fresh process after the first one fails to initialize",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* fs.makeTempDirectoryScoped();
+          const binaryPath = `${cwd}/vibe-app-server`;
+          yield* fs.writeFileString(
+            binaryPath,
+            `#!/usr/bin/env node
+const fs = require("node:fs");
+const first = !fs.existsSync("started");
+fs.writeFileSync("started", "");
+require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+  const {channelId, message} = JSON.parse(line);
+  if (message?.method !== "initialize") return;
+  const response = first ? {error:{code:-32603,message:"Startup failed"}} : {result:{}};
+  console.log(JSON.stringify({channelId,message:{id:message.id,jsonrpc:"2.0",...response}}));
+});
+`,
+          );
+          yield* fs.chmod(binaryPath, 0o700);
+          const host = yield* makeVibeMultiplexHost({
+            binaryPath,
+            cwd,
+            environment: { PATH: (yield* HostProcess.Environment).PATH },
+          });
+          assert.equal((yield* Effect.flip(host.openChannel())).detail, "Startup failed");
+          yield* host.openChannel();
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -521,55 +634,69 @@ lines.on("line", line => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect(
-    "keeps a child's approval after the parent ends and settles it when Vibe expires it",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const { host, fake } = yield* makeFakeVibeHost({
-            onTurnStart: ({ turnId, fake }) => {
-              fake.sendServerRequest(1, "callback/call", {
-                callback: {
-                  id: "approval",
-                  sessionId: "child",
-                  turnId: "child-turn",
-                  type: "callback",
-                  callbackId: "cb",
-                  detail: {
-                    kind: "approval",
-                    effect: { kind: "shell", input: { command: "echo hello" } },
-                    choices: ["approve", "deny"],
-                  },
-                  state: { status: "open" },
+  it.effect("settles a child's approval that expires while the next prompt is rejected", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let parentDone = false;
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method, fake }) => {
+            if (method !== "turn/start" || !parentDone) return;
+            fake.emitNotification("history/entryUpdated", {
+              sessionId: "child",
+              turnId: "child-turn",
+              entryId: "approval",
+              patch: [
+                {
+                  op: "replace",
+                  path: "/state",
+                  value: { status: "expired", reason: "timeout" },
                 },
-              });
-              fake.emitTextTurn(turnId, "Parent done");
-            },
-          });
-          const adapter = yield* makeVibeAdapter({
-            instanceId: ProviderInstanceId.make("vibe"),
-            host,
-          });
-          const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
-          const thread = yield* client.ensureThread();
-          yield* thread.turn("delegate");
-          assert.deepInclude(client.requests()[0], { status: "pending", providerTurnId: null });
-          assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
-          fake.emitNotification("history/entryUpdated", {
-            sessionId: "child",
-            turnId: "child-turn",
-            entryId: "approval",
-            patch: [
-              { op: "replace", path: "/state", value: { status: "expired", reason: "timeout" } },
-            ],
-          });
-          yield* client.awaitEventOf(
-            "runtime_request.updated",
-            (event) => event.runtimeRequest.status === "cancelled",
-          );
-          assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
-        }),
-      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+              ],
+            });
+            return new VibeMultiplexError({
+              operation: method,
+              detail: "Rejected",
+              code: "conflict",
+              rejected: true,
+            });
+          },
+          onTurnStart: ({ turnId, fake }) => {
+            parentDone = true;
+            fake.sendServerRequest(1, "callback/call", {
+              callback: {
+                id: "approval",
+                sessionId: "child",
+                turnId: "child-turn",
+                type: "callback",
+                callbackId: "cb",
+                detail: {
+                  kind: "approval",
+                  effect: { kind: "shell", input: { command: "echo hello" } },
+                  choices: ["approve", "deny"],
+                },
+                state: { status: "open" },
+              },
+            });
+            fake.emitTextTurn(turnId, "Parent done");
+          },
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        yield* thread.turn("delegate");
+        assert.deepInclude(client.requests()[0], { status: "pending", providerTurnId: null });
+        assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("next"))));
+        assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
+        yield* client.awaitEventOf(
+          "runtime_request.updated",
+          (event) => event.runtimeRequest.status === "cancelled",
+        );
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.effect("steers without interrupting the turn and streams JSON Patch deltas", () =>
@@ -655,6 +782,10 @@ lines.on("line", line => {
         const adapter = yield* makeVibeAdapter({ instanceId, host });
         const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
         const thread = yield* client.ensureThread();
+        yield* thread.turn("first");
+        yield* thread.turn("same model");
+        const injections = () => fake.requests.filter((r) => r.method === "session/context/inject");
+        assert.lengthOf(injections(), 1);
         yield* thread.applyModel({
           instanceId,
           model: "other-model",
@@ -662,6 +793,9 @@ lines.on("line", line => {
         });
         const write = fake.requests.find((r) => r.method === "config/model/write");
         assert.deepInclude(write?.params, { sessionOnly: true, modelAlias: "other-model" });
+        yield* thread.turn("new model", { modelSelection: { instanceId, model: "other-model" } });
+        assert.lengthOf(injections(), 2);
+        assert.include(JSON.stringify(injections()[1]?.params.input), "other-model");
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );

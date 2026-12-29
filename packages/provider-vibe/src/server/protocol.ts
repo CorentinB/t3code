@@ -64,7 +64,6 @@ export type VibeJsonPatchOperation = typeof VibeJsonPatchOperation.Type;
 export const VibePublicError = Schema.Struct({
   message: Schema.String,
   code: Schema.optional(Schema.NullOr(Schema.String)),
-  category: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type VibePublicError = typeof VibePublicError.Type;
 
@@ -224,16 +223,25 @@ export function applyVibeJsonPatch(
   operations: ReadonlyArray<VibeJsonPatchOperation>,
 ): Record<string, unknown> {
   // Shell output grows with every chunk. Avoid copying the entire transcript on each append.
-  const [op] = operations;
+  const [first, second] = operations;
+  const [op, timestamp] = first?.path === "/updatedAt" ? [second, first] : [first, second];
   if (
-    operations.length === 1 &&
+    operations.length <= 2 &&
+    (!timestamp ||
+      (timestamp.op === "replace" &&
+        timestamp.path === "/updatedAt" &&
+        typeof timestamp.value === "number")) &&
     op?.op === "append" &&
     op.path === "/state/outputText" &&
     typeof op.value === "string"
   ) {
     const state = asRecord(source.state);
     if (state && (typeof state.outputText === "string" || state.outputText === undefined)) {
-      return { ...source, state: { ...state, outputText: (state.outputText ?? "") + op.value } };
+      return {
+        ...source,
+        ...(timestamp ? { updatedAt: timestamp.value } : {}),
+        state: { ...state, outputText: (state.outputText ?? "") + op.value },
+      };
     }
   }
   let root: unknown = cloneValue(source);
@@ -532,10 +540,8 @@ export function toVibeUserInputCallbackOutput(
   };
 }
 
-export function isVibeUsageLimitError(
-  error: Pick<VibePublicError, "message" | "code" | "category"> | undefined | null,
-): boolean {
+export function isVibeUsageLimitError(error: VibePublicError | undefined | null): boolean {
   if (!error) return false;
-  if (error.category === "rate_limited" || error.code === "rate_limited") return true;
+  if (error.code === "rate_limit" || error.code === "usage_limit") return true;
   return /rate.?limit|quota|429|too many requests/iu.test(error.message);
 }

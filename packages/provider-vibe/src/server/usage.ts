@@ -1,7 +1,9 @@
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -38,7 +40,7 @@ const VibeListingSummary = Schema.Struct({
     ),
   }),
 });
-const decodeListingSummary = Schema.decodeUnknownOption(VibeListingSummary);
+const decodeListingSummary = Schema.decodeUnknownOption(Schema.fromJsonString(VibeListingSummary));
 
 const VibeSessionMeta = Schema.Struct({
   session_id: Schema.optional(Schema.String),
@@ -53,7 +55,8 @@ const VibeSessionMeta = Schema.Struct({
     ),
   ),
 });
-const decodeSessionMeta = Schema.decodeUnknownOption(VibeSessionMeta);
+
+const decodeMetaFile = Schema.decodeUnknownOption(Schema.fromJsonString(VibeSessionMeta));
 
 const GATEWAY_MODEL_PREFIX = /^(?:azure_ai|vertex_ai|openai|anthropic|mistral|litellm)\//iu;
 
@@ -80,11 +83,9 @@ function resolveTimestampMs(
 export function parseVibeSessionUsage(input: {
   readonly sessionDirName: string;
   readonly listing: typeof VibeListingSummary.Type;
-  readonly metaRaw?: unknown;
+  readonly meta?: typeof VibeSessionMeta.Type | undefined;
 }): UsageRecord | null {
-  const { listing } = input;
-  const metaOpt = input.metaRaw !== undefined ? decodeSessionMeta(input.metaRaw) : Option.none();
-  const meta = Option.getOrUndefined(metaOpt);
+  const { listing, meta } = input;
 
   const usage = listing.entry.session.tokenUsage;
   if (!usage) return null;
@@ -130,28 +131,25 @@ export function parseVibeSessionUsage(input: {
   };
 }
 
-function readJsonFile(
-  fs: FileSystem.FileSystem,
-  filePath: string,
-): Effect.Effect<unknown | undefined> {
-  return fs.readFileString(filePath).pipe(
-    Effect.map((text) => {
-      try {
-        return JSON.parse(text) as unknown;
-      } catch {
-        return undefined;
-      }
-    }),
-    Effect.orElseSucceed(() => undefined),
-  );
-}
+let lastScan:
+  | {
+      readonly startedAt: number;
+      readonly coveredSince: number;
+      readonly scans: readonly ProviderUsageScan[];
+    }
+  | undefined;
 
 export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileSystem | Path.Path> =
   {
     kind: "scan",
     provider: "vibe",
     rateModel: vibeRateModel,
-    scan: Effect.fn("vibeUsageReader.scan")(function* ({ instances, retentionCutoffMs }) {
+    scan: Effect.fn("vibeUsageReader.scan")(function* ({
+      instances,
+      retentionCutoffMs,
+      fromMemory,
+      maxStaleMs,
+    }) {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const home = yield* HostProcess.HomeDirectory;
@@ -167,8 +165,24 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         const vibeHome = vibeHomeRaw
           ? expandHomePath(vibeHomeRaw, userHome)
           : path.join(userHome, ".vibe");
-        unifiedDirs.add(path.join(vibeHome, "logs", "session", "unified"));
+        unifiedDirs.add(path.resolve(vibeHome, "logs", "session", "unified"));
       }
+
+      const startedAt = yield* Clock.currentTimeMillis;
+      const cached =
+        lastScan &&
+        lastScan.coveredSince <= retentionCutoffMs &&
+        lastScan.scans.length === unifiedDirs.size &&
+        lastScan.scans.every((scan) => unifiedDirs.has(scan.dir))
+          ? lastScan
+          : undefined;
+      if (fromMemory) {
+        return (cached?.scans ?? Array.from(unifiedDirs, (dir) => ({ dir, files: [] }))).map(
+          (scan) => ({ ...scan, refreshing: true as const }),
+        );
+      }
+      if (cached && maxStaleMs && maxStaleMs > 0 && startedAt - cached.startedAt <= maxStaleMs)
+        return cached.scans;
 
       const scans: Array<ProviderUsageScan> = [];
       for (const dir of unifiedDirs) {
@@ -187,8 +201,17 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
               if (entry.startsWith(".")) return;
               const sessionDir = path.join(dir, entry);
               const listingPath = path.join(sessionDir, "listing-summary.json");
-              const listingRaw = yield* readJsonFile(fs, listingPath);
-              const listing = decodeListingSummary(listingRaw);
+              const raw = yield* Effect.result(fs.readFileString(listingPath));
+              if (Result.isFailure(raw)) {
+                const { reason } = raw.failure;
+                if (
+                  reason._tag !== "NotFound" &&
+                  !(Predicate.hasProperty(reason.cause, "code") && reason.cause.code === "ENOTDIR")
+                )
+                  skipped++;
+                return;
+              }
+              const listing = decodeListingSummary(raw.success);
               if (Option.isNone(listing)) {
                 skipped++;
                 return;
@@ -196,11 +219,14 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
               if (!listing.value.entry.session.tokenUsage) return;
               const updated = resolveTimestampMs(listing.value, undefined);
               if (updated !== null && updated < retentionCutoffMs) return;
-              const metaRaw = yield* readJsonFile(fs, path.join(sessionDir, "meta.json"));
+              const meta = yield* fs.readFileString(path.join(sessionDir, "meta.json")).pipe(
+                Effect.map((text) => Option.getOrUndefined(decodeMetaFile(text))),
+                Effect.orElseSucceed(() => undefined),
+              );
               const record = parseVibeSessionUsage({
                 sessionDirName: entry,
                 listing: listing.value,
-                metaRaw,
+                meta,
               });
               if (record && record.timestampMs >= retentionCutoffMs)
                 return { path: listingPath, records: [record] };
@@ -215,6 +241,11 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         });
       }
 
+      if (!lastScan || lastScan.startedAt <= startedAt) {
+        lastScan = scans.every((scan) => scan.status === "ok" || scan.status === "missing")
+          ? { startedAt, coveredSince: retentionCutoffMs, scans }
+          : undefined;
+      }
       return scans;
     }),
   };
