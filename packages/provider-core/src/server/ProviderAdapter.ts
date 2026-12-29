@@ -1003,6 +1003,9 @@ export interface ProviderAdapterSessionRuntime {
     readonly importedNativeSession?: boolean;
     /** The run this load is for, when it continues a run a server restart cut off. */
     readonly restartContinuationRunId?: RunId;
+    /** A resumed session may already have finished this turn before the server reconnects. */
+    readonly restartNativeTurnId?: string;
+    readonly answeringStoredQuestion?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterError>;
   /**
    * How a native subagent's first run since `startedAt` ended, waiting for it if it still runs.

@@ -1,0 +1,46 @@
+import { describe, it, assert } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import { checkVibeProviderStatus } from "./status.ts";
+import { ENABLED_VIBE_SETTINGS, makeFakeVibeHost } from "./fakeVibeHost.ts";
+
+describe("checkVibeProviderStatus", () => {
+  it.effect("discovers models, thinking levels, context windows, version, and auth", () =>
+    Effect.gen(function* () {
+      const { host } = yield* makeFakeVibeHost({
+        models: [
+          {
+            name: "test-reasoner",
+            alias: "test-model",
+            displayName: "test-model",
+            thinking: "xhigh",
+            thinkingLevels: ["low", "medium", "high", "xhigh"],
+            supportsImages: true,
+            maxContextLength: 1048576,
+          },
+          { name: "plain", alias: "plain" },
+        ],
+      });
+      const discoveredWindows = new Map<string, number>();
+      const snapshot = yield* checkVibeProviderStatus(ENABLED_VIBE_SETTINGS, host, {
+        onCatalogDiscovered: (catalog) =>
+          Effect.sync(() => {
+            for (const [k, v] of catalog.contextWindows) discoveredWindows.set(k, v);
+          }),
+      });
+
+      assert.strictEqual(snapshot.status, "ready");
+      assert.strictEqual(snapshot.version, "3.2.2");
+      assert.strictEqual(snapshot.auth.status, "authenticated");
+      assert.deepStrictEqual(snapshot.supportedRuntimeModes, [
+        "approval-required",
+        "auto-accept-edits",
+        "full-access",
+      ]);
+      assert.strictEqual(snapshot.models.length, 2);
+      assert.deepEqual(snapshot.models[1]?.capabilities?.optionDescriptors ?? [], []);
+      assert.strictEqual(snapshot.models[0]?.slug, "test-model");
+      assert.strictEqual(discoveredWindows.get("test-model"), 1048576);
+    }),
+  );
+});

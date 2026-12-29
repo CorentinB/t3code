@@ -1160,6 +1160,7 @@ export const make = Effect.gen(function* () {
     "XDG_DATA_HOME",
     "ANTIGRAVITY_DATA_DIR",
     "MUSE_HOME",
+    "VIBE_HOME",
   ]);
 
   const persistedSummarySettings = (settings: ServerSettingsValue) => ({
@@ -1175,11 +1176,14 @@ export const make = Effect.gen(function* () {
         const normalizeEnvName = (name: string) =>
           hostPlatform === "win32" ? name.toUpperCase() : name;
         const safeEnvMap = new Map<string, string | null>();
-        if (instance.driver === "githubCopilot" && hostEnvironment.COPILOT_HOME) {
-          safeEnvMap.set(
-            "COPILOT_HOME",
-            `sha256:${hashCacheDiscriminator(hostEnvironment.COPILOT_HOME)}`,
-          );
+        const homeKey =
+          instance.driver === "githubCopilot"
+            ? "COPILOT_HOME"
+            : instance.driver === "vibe"
+              ? "VIBE_HOME"
+              : undefined;
+        if (homeKey && hostEnvironment[homeKey]) {
+          safeEnvMap.set(homeKey, `sha256:${hashCacheDiscriminator(hostEnvironment[homeKey])}`);
         }
         for (const variable of instance.environment ?? []) {
           const normalizedName = normalizeEnvName(variable.name);

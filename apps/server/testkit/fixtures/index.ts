@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { claudeBackgroundSubagentAfterRootInput } from "./claude_background_subagent_after_root/input.ts";
 import { assertClaudeBackgroundSubagentAfterRootOutput } from "./claude_background_subagent_after_root/output.ts";
@@ -804,6 +804,12 @@ export const ORCHESTRATOR_REPLAY_FIXTURES: ReadonlyArray<OrchestratorReplayFixtu
     name: "simple",
     buildInput: simpleInput,
     providers: [
+      {
+        driver: ProviderDriverKind.make("vibe"),
+        transcriptFile: new URL("./simple/vibe_transcript.ndjson", import.meta.url),
+        modelSelection: { instanceId: ProviderInstanceId.make("vibe"), model: "test-model" },
+        assertOutput: assertSimpleOutput,
+      },
       {
         driver: ProviderDriverKind.make("codex"),
         transcriptFile: new URL("./simple/codex_transcript.ndjson", import.meta.url),

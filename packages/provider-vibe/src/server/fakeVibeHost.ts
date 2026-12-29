@@ -1,0 +1,373 @@
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import type { VibeSettings } from "../settings.ts";
+import {
+  VibeMultiplexError,
+  type VibeChannel,
+  type VibeMultiplexHost,
+  type VibeNotification,
+  type VibeServerRequest,
+} from "./multiplexHost.ts";
+
+const isVibeMultiplexError = Schema.is(VibeMultiplexError);
+
+export const VIBE_DRIVER = ProviderDriverKind.make("vibe");
+
+export const ENABLED_VIBE_SETTINGS: VibeSettings = {
+  enabled: true,
+  binaryPath: "vibe-app-server",
+  customModels: [],
+};
+
+export const VIBE_PLATFORM_LAYER = Layer.mergeAll(
+  AdapterHarness.testLayer(),
+  Layer.succeed(HostProcess.Platform, "linux"),
+);
+
+export interface FakeVibeChannelControls {
+  readonly sessionId: () => string;
+  readonly emitNotification: (method: string, params: Record<string, unknown>) => void;
+  readonly sendServerRequest: (
+    id: string | number,
+    method: string,
+    params: Record<string, unknown>,
+  ) => void;
+  readonly emitTextTurn: (turnId: string, text: string) => void;
+  readonly disconnect: (reason?: string) => Effect.Effect<void>;
+  readonly requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }>;
+}
+
+export interface FakeVibeHostOptions {
+  readonly idPrefix?: string;
+  readonly autoReply?: boolean;
+  readonly models?: ReadonlyArray<Record<string, unknown>>;
+  readonly onTurnStart?: (ctx: {
+    readonly turnId: string;
+    readonly params: Record<string, unknown>;
+    readonly fake: FakeVibeChannelControls;
+  }) => void;
+  readonly onTurnSteer?: (ctx: {
+    readonly turnId: string;
+    readonly text: string;
+    readonly params: Record<string, unknown>;
+    readonly fake: FakeVibeChannelControls;
+  }) => void;
+  readonly onTurnInterrupt?: (ctx: {
+    readonly turnId: string;
+    readonly params: Record<string, unknown>;
+    readonly fake: FakeVibeChannelControls;
+  }) => void;
+  readonly onCallbackResult?: (ctx: {
+    readonly params: Record<string, unknown>;
+    readonly fake: FakeVibeChannelControls;
+  }) => void;
+  readonly onRequest?: (ctx: {
+    readonly timeoutMs: number | undefined;
+    readonly method: string;
+    readonly params: Record<string, unknown>;
+    readonly fake: FakeVibeChannelControls;
+  }) => unknown | undefined;
+}
+
+export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
+  Effect.sync(() => {
+    const prefix = options.idPrefix ?? "vibe-test";
+    let nextChannel = 1;
+    let nextSession = 1;
+    let nextTurn = 1;
+    let nextEntry = 1;
+    let syntheticTimestamp = 1_765_000_000_000;
+    let currentSessionId = `${prefix}-session-1`;
+
+    const notificationHandlers = new Set<(n: VibeNotification) => void>();
+    const serverRequestHandlers = new Set<(r: VibeServerRequest) => void>();
+    const closeHandlers = new Set<(reason: Error) => void>();
+    const requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }> =
+      [];
+    const historyBySession = new Map<string, Array<Record<string, unknown>>>();
+
+    const emitNotification = (method: string, params: Record<string, unknown>) => {
+      for (const handler of notificationHandlers) {
+        handler({ method, params });
+      }
+    };
+
+    const sendServerRequest = (
+      id: string | number,
+      method: string,
+      params: Record<string, unknown>,
+    ) => {
+      for (const handler of serverRequestHandlers) {
+        handler({ id, method, params });
+      }
+    };
+
+    const emitTextTurn = (turnId: string, text: string) => {
+      const entryId = `${prefix}-msg-${nextEntry++}`;
+      const ts = syntheticTimestamp++;
+      const entry = {
+        id: entryId,
+        sessionId: currentSessionId,
+        turnId,
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text }],
+        generationStatus: "completed",
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      const hist = historyBySession.get(currentSessionId) ?? [];
+      hist.push(entry);
+      historyBySession.set(currentSessionId, hist);
+      emitNotification("history/entryAdded", {
+        sessionId: currentSessionId,
+        turnId,
+        entry,
+      });
+      emitNotification("turn/completed", {
+        sessionId: currentSessionId,
+        turn: {
+          id: turnId,
+          sessionId: currentSessionId,
+          status: "completed",
+          finalAnswer: text,
+        },
+      });
+    };
+
+    const controls: FakeVibeChannelControls = {
+      sessionId: () => currentSessionId,
+      emitNotification,
+      sendServerRequest,
+      emitTextTurn,
+      disconnect: (reason = "Fake Vibe transport crashed") =>
+        Effect.sync(() => {
+          const err = new Error(reason);
+          for (const handler of closeHandlers) {
+            handler(err);
+          }
+        }),
+      requests,
+    };
+
+    const defaultModels = options.models ?? [
+      {
+        name: "mistral/test-model",
+        alias: "test-model",
+        displayName: "Test model",
+        thinking: "high",
+        thinkingLevels: ["low", "medium", "high"],
+        supportsImages: true,
+        maxContextLength: 262144,
+      },
+    ];
+
+    const makeState = (sessionId: string, overrides?: Record<string, unknown>) => ({
+      session: {
+        id: sessionId,
+        cwd: "/tmp/vibe-test",
+        model: "test-model",
+        reasoningEffort: "high",
+        ...overrides,
+      },
+      history: historyBySession.get(sessionId) ?? [],
+      turns: [],
+      activeCallbacks: [],
+      childSessions: [],
+      contextWindow: 262144,
+    });
+
+    const host: VibeMultiplexHost = {
+      openChannel: () =>
+        Effect.sync(() => {
+          const channelId = String(nextChannel++);
+          let policy = "ask";
+          const channel: VibeChannel = {
+            channelId,
+            initializeResult: {
+              serverInfo: { name: "vibe-app-server", version: "3.2.2" },
+            },
+            request: (method, params, timeoutMs) =>
+              Effect.suspend(() => {
+                requests.push({ method, params });
+                if (method === "session/start" || method === "session/resume") {
+                  policy = (params.agentConfig as { approvalPolicy: string }).approvalPolicy;
+                }
+                if (method === "session/approvalPolicy/update")
+                  policy = String(params.approvalPolicy);
+                if (options.onRequest) {
+                  const custom = options.onRequest({ method, params, timeoutMs, fake: controls });
+                  if (isVibeMultiplexError(custom))
+                    return Effect.yieldNow.pipe(Effect.andThen(Effect.fail(custom)));
+                  if (custom !== undefined) return Effect.succeed(custom);
+                }
+                switch (method) {
+                  case "agents/list":
+                    return Effect.succeed({
+                      approvalPolicies: ["ask", "accept-edits", "auto-approve"].map((name) => ({
+                        name,
+                      })),
+                    });
+                  case "runtime/read":
+                    return Effect.succeed({
+                      runtime: {
+                        activeApprovalPolicy: { name: policy },
+                        bypassToolPermissions: policy === "auto-approve",
+                      },
+                    });
+                  case "config/read":
+                    return Effect.succeed({
+                      config: {
+                        activeModel: defaultModels[0] ?? null,
+                        models: defaultModels,
+                        defaultModelAlias: "test-model",
+                        defaultApprovalPolicy: "ask",
+                        imagesSupported: true,
+                      },
+                    });
+                  case "setup/status":
+                    return Effect.succeed({
+                      provider: { name: "mistral" },
+                      hasApiKey: true,
+                      activeCredentialSource: "process_env",
+                    });
+                  case "session/start": {
+                    currentSessionId = `${prefix}-session-${nextSession++}`;
+                    historyBySession.set(currentSessionId, []);
+                    return Effect.succeed({
+                      state: makeState(
+                        currentSessionId,
+                        typeof params.model === "string" ? { model: params.model } : undefined,
+                      ),
+                    });
+                  }
+                  case "session/resume": {
+                    const requested =
+                      typeof params.sessionId === "string" ? params.sessionId : currentSessionId;
+                    currentSessionId = requested;
+                    return Effect.succeed({ state: makeState(currentSessionId) });
+                  }
+                  case "session/read":
+                    return Effect.succeed({ state: makeState(currentSessionId) });
+                  case "session/stop":
+                    return Effect.succeed({ closed: true });
+                  case "session/rename":
+                    return Effect.succeed({ title: params.title ?? "" });
+                  case "session/approvalPolicy/update":
+                    return Effect.succeed({ applied: true });
+                  case "config/model/write":
+                    return Effect.succeed({ applied: true });
+                  case "session/context/inject":
+                    return Effect.succeed({ entries: [] });
+                  case "turn/start": {
+                    const turnId = `${prefix}-turn-${nextTurn++}`;
+                    const turn = {
+                      id: turnId,
+                      sessionId: currentSessionId,
+                      status: "in_progress",
+                    };
+                    queueMicrotask(() => {
+                      emitNotification("turn/started", { sessionId: currentSessionId, turn });
+                      if (options.onTurnStart) {
+                        options.onTurnStart({ turnId, params, fake: controls });
+                      } else if (options.autoReply !== false) {
+                        emitTextTurn(turnId, "Hello from fake Vibe");
+                      }
+                    });
+                    return Effect.succeed({ turn });
+                  }
+                  case "turn/steer": {
+                    const turnId =
+                      typeof params.expectedTurnId === "string"
+                        ? params.expectedTurnId
+                        : `${prefix}-turn-1`;
+                    const blocks = Array.isArray(params.message) ? params.message : [];
+                    const text = blocks
+                      .map((b) =>
+                        typeof b === "object" &&
+                        b !== null &&
+                        "text" in b &&
+                        typeof b.text === "string"
+                          ? b.text
+                          : "",
+                      )
+                      .join("\n");
+                    queueMicrotask(() => {
+                      emitNotification("history/entryAdded", {
+                        sessionId: currentSessionId,
+                        turnId,
+                        entry: {
+                          id: `${prefix}-steer-${nextEntry++}`,
+                          sessionId: currentSessionId,
+                          turnId,
+                          type: "message",
+                          role: "user",
+                          source: "steer",
+                          content: [{ type: "text", text }],
+                          generationStatus: "completed",
+                        },
+                      });
+                      options.onTurnSteer?.({ turnId, text, params, fake: controls });
+                    });
+                    return Effect.succeed({ accepted: true });
+                  }
+                  case "turn/interrupt": {
+                    const turnId =
+                      typeof params.expectedTurnId === "string"
+                        ? params.expectedTurnId
+                        : `${prefix}-turn-1`;
+                    queueMicrotask(() => {
+                      if (options.onTurnInterrupt) {
+                        options.onTurnInterrupt({ turnId, params, fake: controls });
+                      } else {
+                        emitNotification("turn/completed", {
+                          sessionId: currentSessionId,
+                          turn: {
+                            id: turnId,
+                            sessionId: currentSessionId,
+                            status: "interrupted",
+                          },
+                        });
+                      }
+                    });
+                    return Effect.succeed({ accepted: true });
+                  }
+                  case "callback/result": {
+                    queueMicrotask(() => {
+                      options.onCallbackResult?.({ params, fake: controls });
+                    });
+                    return Effect.succeed({});
+                  }
+                  default:
+                    return Effect.fail(
+                      new VibeMultiplexError({
+                        operation: method,
+                        detail: `Unhandled fake Vibe RPC method: ${method}`,
+                      }),
+                    );
+                }
+              }),
+            respond: () => Effect.void,
+            onNotification: (handler) => {
+              notificationHandlers.add(handler);
+              return () => notificationHandlers.delete(handler);
+            },
+            onServerRequest: (handler) => {
+              serverRequestHandlers.add(handler);
+              return () => serverRequestHandlers.delete(handler);
+            },
+            onClose: (handler) => {
+              closeHandlers.add(handler);
+              return () => closeHandlers.delete(handler);
+            },
+          };
+          return channel;
+        }),
+    };
+
+    return { host, fake: controls };
+  });

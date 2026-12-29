@@ -3198,9 +3198,18 @@ export const layer: Layer.Layer<
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession,
+                ...(providerMessage.creationSource === "server" &&
+                providerMessage.id.startsWith("async-answer:")
+                  ? { answeringStoredQuestion: true }
+                  : {}),
                 ...(run.restartContinuationOfRunId === undefined
                   ? {}
-                  : { restartContinuationRunId: run.id }),
+                  : {
+                      restartContinuationRunId: run.id,
+                      ...(cutTurn?.turn.nativeTurnRef?.strength === "strong"
+                        ? { restartNativeTurnId: cutTurn.nativeTurnId }
+                        : {}),
+                    }),
               }),
         );
         if (resumed._tag === "Success" && nativeSessionLacksKeptTurns) {

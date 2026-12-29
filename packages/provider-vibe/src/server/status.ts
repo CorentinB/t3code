@@ -1,0 +1,180 @@
+import { ServerProviderModel } from "@t3tools/contracts/server";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import {
+  buildServerProvider,
+  isCommandMissingCause,
+  providerModelsFromSettings,
+  type ProviderProbeResult,
+} from "@t3tools/provider-core/server/snapshotProbe";
+
+import type { VibeSettings } from "../settings.ts";
+import {
+  readVibeModelCatalogFromChannel,
+  vibeModelCapabilities,
+  type VibeModelCatalogResult,
+} from "./modelCatalog.ts";
+import type { VibeMultiplexHost } from "./multiplexHost.ts";
+import { VibeSetupStatusResult, decodePolicies, supportedRuntimeModes } from "./protocol.ts";
+
+export const VIBE_PRESENTATION = {
+  displayName: "Mistral Vibe",
+  showInteractionModeToggle: false,
+  reportsContextWindow: true,
+  supportedRuntimeModes: ["approval-required"],
+} as const;
+
+const FALLBACK_CAPABILITIES = vibeModelCapabilities();
+const decodeSetupStatus = Schema.decodeUnknownOption(VibeSetupStatusResult);
+
+function formatVibeAuthLabel(setup: VibeSetupStatusResult | undefined): {
+  readonly status: "authenticated" | "unauthenticated" | "unknown";
+  readonly label?: string;
+} {
+  if (!setup) return { status: "unknown" };
+  if (setup.hasApiKey === true) {
+    const providerName = setup.provider?.name?.trim();
+    const label =
+      setup.activeCredentialSource === "oidc" || setup.activeCredentialSource === "oauth"
+        ? "Mistral account"
+        : providerName && providerName !== "mistral"
+          ? `Mistral Vibe (${providerName})`
+          : "Mistral API key";
+    return { status: "authenticated", label };
+  }
+  if (setup.oidcEnabled === true && setup.activeCredentialSource) {
+    return { status: "authenticated", label: "Mistral account" };
+  }
+  if (setup.hasApiKey === false) {
+    return { status: "unauthenticated", label: "Not signed in" };
+  }
+  return { status: "unknown" };
+}
+
+export const makePendingVibeProvider = Effect.fn("makePendingVibeProvider")(function* (
+  settings: VibeSettings,
+) {
+  return buildServerProvider({
+    presentation: VIBE_PRESENTATION,
+    enabled: settings.enabled,
+    checkedAt: DateTime.formatIso(yield* DateTime.now),
+    models: providerModelsFromSettings([], settings.customModels, FALLBACK_CAPABILITIES),
+    probe: {
+      installed: false,
+      version: null,
+      status: "warning",
+      auth: { status: "unknown" },
+      message: settings.enabled
+        ? "Checking Mistral Vibe app-server availability..."
+        : "Mistral Vibe is disabled in T3 Code settings.",
+    },
+  });
+});
+
+export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(function* (
+  settings: VibeSettings,
+  host: VibeMultiplexHost,
+  options?: {
+    readonly onCatalogDiscovered?: (catalog: VibeModelCatalogResult) => Effect.Effect<void>;
+    readonly startupTimeoutMs?: number;
+  },
+) {
+  if (!settings.enabled) return yield* makePendingVibeProvider(settings);
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  let modes: ReturnType<typeof supportedRuntimeModes> = ["approval-required"];
+  const snapshot = (probe: ProviderProbeResult, models: ReadonlyArray<ServerProviderModel> = []) =>
+    buildServerProvider({
+      presentation: { ...VIBE_PRESENTATION, supportedRuntimeModes: modes },
+      enabled: true,
+      checkedAt,
+      models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
+      probe,
+    });
+
+  const startupTimeoutMs = options?.startupTimeoutMs ?? 20_000;
+  const probeResult = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const channel = yield* host.openChannel({ startupTimeoutMs });
+      const version = channel.initializeResult.serverInfo?.version?.trim() || null;
+      const catalog = yield* readVibeModelCatalogFromChannel(channel);
+      const { approvalPolicies } = yield* channel
+        .request("agents/list", {})
+        .pipe(Effect.flatMap(decodePolicies));
+      modes = supportedRuntimeModes(approvalPolicies.map((policy) => policy.name));
+      const rawSetup = yield* channel
+        .request("setup/status", {}, 5_000)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      const setup =
+        rawSetup !== undefined ? Option.getOrUndefined(decodeSetupStatus(rawSetup)) : undefined;
+      return { version, catalog, setup };
+    }),
+  ).pipe(Effect.timeoutOption(startupTimeoutMs + 5_000), Effect.result);
+
+  if (Result.isFailure(probeResult)) {
+    const cause = probeResult.failure.cause;
+    const missing =
+      isCommandMissingCause(probeResult.failure) ||
+      isCommandMissingCause(cause) ||
+      (typeof cause === "object" &&
+        cause !== null &&
+        "code" in cause &&
+        (cause as { code?: unknown }).code === "ENOENT") ||
+      /\bENOENT\b/u.test(probeResult.failure.message);
+    return snapshot({
+      installed: !missing,
+      version: null,
+      status: "error",
+      auth: { status: "unknown" },
+      message: missing
+        ? "Mistral Vibe app-server (`vibe-app-server`) was not found. Install Mistral Vibe on this T3 server host."
+        : `Failed to connect to Mistral Vibe app-server: ${probeResult.failure.message}`,
+    });
+  }
+  if (Option.isNone(probeResult.success)) {
+    return snapshot({
+      installed: true,
+      version: null,
+      status: "error",
+      auth: { status: "unknown" },
+      message: "Mistral Vibe app-server status probe timed out.",
+    });
+  }
+
+  const { version, catalog, setup } = probeResult.success.value;
+  if (options?.onCatalogDiscovered) {
+    yield* options.onCatalogDiscovered(catalog);
+  }
+
+  const auth = formatVibeAuthLabel(setup);
+  if (auth.status === "unauthenticated") {
+    return snapshot(
+      {
+        installed: true,
+        version,
+        status: "warning",
+        auth,
+        message:
+          "Mistral Vibe is not authenticated. Configure credentials or sign in on this host.",
+      },
+      catalog.models,
+    );
+  }
+
+  return snapshot(
+    {
+      installed: true,
+      version,
+      auth,
+      ...(catalog.models.length > 0
+        ? { status: "ready" }
+        : {
+            status: "warning",
+            message: "Mistral Vibe returned no configured models.",
+          }),
+    },
+    catalog.models,
+  );
+});

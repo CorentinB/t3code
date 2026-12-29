@@ -1,0 +1,540 @@
+import { describe, it, assert } from "@effect/vitest";
+import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, ChatImageAttachment } from "@t3tools/contracts/chatAttachment";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+
+import { makeVibeMultiplexHost } from "./multiplexHost.ts";
+import { vibeApprovalOptions } from "./protocol.ts";
+import { buildVibeContentBlocks } from "./sessionOperations.ts";
+import { makeVibeAdapter } from "./adapter.ts";
+import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
+
+describe("VibeAdapter", () => {
+  it("distinguishes a persistent command prefix from a one-command grant and keeps denial available", () => {
+    const options = vibeApprovalOptions({
+      choices: ["approve_for_session", "approve_permanently"],
+      grantScopes: {
+        approve_for_session: [{ kind: "exact_command", subject: "git diff README.md" }],
+        approve_permanently: [{ kind: "command_prefix", subject: "git diff" }],
+      },
+    });
+    assert.include(options[0]?.label ?? "", "exact command");
+    assert.include(options[1]?.label ?? "", "command prefix “git diff”");
+    assert.equal(options[2]?.decision, "decline");
+    assert.deepEqual(
+      vibeApprovalOptions({ choices: ["approve_permanently"] }).map((o) => o.decision),
+      ["decline"],
+    );
+  });
+  it.effect("refuses a session which silently bypasses supervised permissions", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host, fake } = yield* makeFakeVibeHost({
+          onRequest: ({ method }) =>
+            method === "runtime/read"
+              ? { runtime: { activeApprovalPolicy: { name: "ask" }, bypassToolPermissions: true } }
+              : undefined,
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter, {
+          model: "test-model",
+          runtimeMode: "approval-required",
+        });
+        const result = yield* Effect.exit(client.ensureThread());
+        assert.isTrue(Exit.isFailure(result));
+        assert.include(String(result), "Vibe applied");
+        assert.isFalse(fake.requests.some((r) => r.method === "turn/start"));
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect("reads older history in order and ignores a child terminal on the parent channel", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method, params }) => {
+            if (method !== "session/read") return;
+            const previous = (params.history as { cursor?: string }).cursor === "previous";
+            const text = previous ? "first" : "second";
+            return {
+              state: {
+                session: { id: params.sessionId },
+                historyBeforeCursor: previous ? null : "previous",
+                history: [
+                  { type: "message", id: text, role: "user", content: [{ type: "text", text }] },
+                ],
+              },
+            };
+          },
+          onTurnStart: ({ turnId, fake }) => {
+            fake.emitNotification("turn/completed", {
+              sessionId: "child",
+              turn: { id: turnId, sessionId: "child", status: "failed" },
+            });
+            fake.emitTextTurn(turnId, "parent response");
+          },
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        const response = yield* thread.turn("hello");
+        assert.equal(response.terminal.status, "completed");
+        const snapshot = yield* client.session.readThreadSnapshot({
+          providerThread: thread.currentProviderThread(),
+        });
+        assert.deepEqual(
+          snapshot.messages.map((m) => m.text),
+          ["first", "second"],
+        );
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect(
+    "keeps Vibe's URL-keyed MCP connections separate across sessions and credential changes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sessions = yield* McpProviderSessions.McpProviderSessions;
+          const instanceId = ProviderInstanceId.make("vibe-native");
+          const connections = new Map<string, string>();
+          for (const [thread, session] of [
+            ["a", "first"],
+            ["b", "second"],
+            ["a", "rotated"],
+          ] as const) {
+            const threadId = ThreadId.make(thread);
+            const authorizationHeader = "Bearer synthetic-" + session;
+            yield* sessions.set({
+              threadId,
+              providerSessionId: session,
+              providerInstanceId: instanceId,
+              environmentId: EnvironmentId.make("test"),
+              endpoint: "http://127.0.0.1:43123/mcp?keep=1",
+              authorizationHeader,
+              browserToolsAvailable: true,
+            });
+            const { host, fake } = yield* makeFakeVibeHost();
+            const adapter = yield* makeVibeAdapter({
+              instanceId,
+              host,
+            });
+            const h = yield* AdapterHarness.open(adapter, { threadId, model: "test-model" });
+            yield* h.ensureThread({ threadId });
+            const config = fake.requests.find((r) => r.method === "session/start")?.params
+              .agentConfig as {
+              mcpServers: Array<{ url: string; headers: { Authorization: string } }>;
+            };
+            const server = config.mcpServers[0]!;
+            const url = new URL(server.url);
+            assert.equal(url.pathname, "/mcp");
+            assert.equal(url.searchParams.get("keep"), "1");
+            assert.notInclude(server.url, "synthetic");
+            if (!connections.has(server.url))
+              connections.set(server.url, server.headers.Authorization);
+            assert.equal(connections.get(server.url), authorizationHeader);
+          }
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect(
+    "attaches a restart to the live Vibe turn and drains updates received during resume",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sessionId = "vibe-test-session-1";
+          const nativeId = "vibe-test-turn-1";
+          const { host, fake } = yield* makeFakeVibeHost({
+            onRequest: ({ method, fake }) => {
+              if (method !== "session/resume") return;
+              fake.emitTextTurn(nativeId, "Recovered answer");
+              return {
+                state: {
+                  session: { id: sessionId, status: { type: "running", activeTurnId: nativeId } },
+                  turns: [{ sessionId, id: nativeId, status: "in_progress" }],
+                },
+              };
+            },
+          });
+          const adapter = yield* makeVibeAdapter({
+            instanceId: ProviderInstanceId.make("vibe-native"),
+
+            host,
+          });
+          const old = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const thread = yield* old.ensureThread();
+          const original = yield* thread.turn("Do this once");
+          const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const restart = RunId.make("resume-run");
+          const resumed = yield* next.session.resumeThread({
+            providerThread: thread.currentProviderThread(),
+            restartContinuationRunId: restart,
+            restartNativeTurnId: nativeId,
+          });
+          const restored = yield* next.ensureThread({ existingProviderThread: resumed });
+          const turn = yield* restored.startTurn("Continue", {
+            runId: restart,
+            runOrdinal: 2,
+            restartContinuationOfRunId: original.turn.runId,
+          });
+          assert.lengthOf(
+            fake.requests.filter((r) => r.method === "turn/start"),
+            1,
+          );
+          assert.lengthOf(
+            fake.requests.filter((r) => r.method === "session/context/inject"),
+            1,
+          );
+          const started = yield* turn.awaitStarted();
+          assert.equal(started.nativeTurnRef?.nativeId, nativeId);
+          assert.notEqual(started.id, original.terminal.providerTurnId);
+          assert.equal((yield* turn.awaitTerminal()).status, "completed");
+          assert.equal(next.assistantText(turn), "Recovered answer");
+          assert.lengthOf(next.terminals(), 1);
+          assert.equal((yield* restored.turn("New work")).terminal.status, "completed");
+          assert.lengthOf(
+            fake.requests.filter((r) => r.method === "turn/start"),
+            2,
+          );
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("accepts a completed snapshot only for the exact interrupted native turn", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sessionId = "vibe-test-session-1";
+        const { host, fake } = yield* makeFakeVibeHost({
+          onRequest: ({ method }) =>
+            method === "session/resume"
+              ? {
+                  state: {
+                    session: { id: sessionId, status: { type: "idle" } },
+                    turns: [{ sessionId, id: "done", status: "completed" }],
+                    history: [
+                      {
+                        type: "message",
+                        id: "answer",
+                        role: "assistant",
+                        turnId: "done",
+                        generationStatus: "completed",
+                        content: [{ type: "text", text: "Finished before reconnect" }],
+                      },
+                    ],
+                  },
+                }
+              : undefined,
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe-native"),
+
+          host,
+        });
+        const original = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* original.ensureThread();
+        for (const id of ["done", "unrelated"]) {
+          const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const runId = RunId.make("restart-" + id);
+          const resumed = yield* next.session.resumeThread({
+            providerThread: thread.currentProviderThread(),
+            restartContinuationRunId: runId,
+            restartNativeTurnId: id,
+          });
+          const restored = yield* next.ensureThread({ existingProviderThread: resumed });
+          const result = yield* restored.turn("Continue", {
+            runId,
+            restartContinuationOfRunId: RunId.make("source"),
+          });
+          assert.equal(result.terminal.status, "completed");
+          assert.equal(
+            next.assistantText(result.turn),
+            id === "done" ? "Finished before reconnect" : "Hello from fake Vibe",
+          );
+        }
+        assert.lengthOf(
+          fake.requests.filter((r) => r.method === "turn/start"),
+          1,
+        );
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect(
+    "transfers a restart load to its retry and stops only the abandoned owner's native turn",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { host, fake } = yield* makeFakeVibeHost({
+            onRequest: ({ method, params }) =>
+              method === "session/resume"
+                ? {
+                    state: {
+                      session: {
+                        id: params.sessionId,
+                        status: { type: "running", activeTurnId: "live" },
+                      },
+                    },
+                  }
+                : undefined,
+          });
+          const adapter = yield* makeVibeAdapter({
+            instanceId: ProviderInstanceId.make("vibe-native"),
+
+            host,
+          });
+          const original = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const thread = yield* original.ensureThread();
+          const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const runId = RunId.make("restart");
+          const retryRunId = RunId.make("retry");
+          const providerThread = yield* next.session.resumeThread({
+            providerThread: thread.currentProviderThread(),
+            restartContinuationRunId: runId,
+            restartNativeTurnId: "live",
+          });
+          yield* next.session.retryRestartLoad!({ providerThread, runId, retryRunId });
+          yield* next.session.endRestartLoad!({ providerThread, runId });
+          assert.isFalse(fake.requests.some((r) => r.method === "turn/interrupt"));
+          yield* next.session.endRestartLoad!({ providerThread, runId: retryRunId });
+          assert.deepEqual(
+            fake.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params),
+            [{ sessionId: fake.sessionId(), expectedTurnId: "live" }],
+          );
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("resumes a stored question without reissuing the interrupted Vibe turn", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host, fake } = yield* makeFakeVibeHost();
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe-native"),
+
+          host,
+        });
+        const first = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* first.ensureThread();
+        const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        yield* next.session.resumeThread({
+          providerThread: thread.currentProviderThread(),
+          answeringStoredQuestion: true,
+        });
+        assert.equal(
+          fake.requests.find((r) => r.method === "session/resume")?.params.interruptLeftTurn,
+          true,
+        );
+        assert.isFalse(fake.requests.some((r) => r.method === "callback/result"));
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "keeps multiplexed channels live across oversized snapshots and rejects only the oversized reply",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* fs.makeTempDirectoryScoped();
+          const binaryPath = `${cwd}/vibe-app-server`;
+          yield* fs.writeFileString(
+            binaryPath,
+            `#!/usr/bin/env node
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const block = Buffer.alloc(1024 * 1024, "x");
+lines.on("line", line => {
+  const {channelId, message} = JSON.parse(line);
+  if (message?.id === undefined) return;
+  const {id, method} = message;
+  const send = frame => JSON.stringify({channelId, message: {jsonrpc: "2.0", ...frame}});
+  const oversized = frame => {
+    const [head, tail] = send(frame).split("PAYLOAD");
+    process.stdout.write(head);
+    for (let i = 0; i < 128; i++) process.stdout.write(block);
+    process.stdout.write(tail + "\\r\\n");
+  };
+  if (method === "turn/start") {
+    oversized({method:"session/snapshot", params:{state:{history:["PAYLOAD"]}}});
+    console.log(send({method:"turn/completed", params:{}}));
+  }
+  if (method === "session/read") return oversized({id, result:"PAYLOAD"});
+  if (method === "turn/steer") return oversized({method:"history/entryAdded", params:{entry:"PAYLOAD"}});
+  console.log(send({id, result:{channelId}}));
+});
+`,
+          );
+          yield* fs.chmod(binaryPath, 0o700);
+          const host = yield* makeVibeMultiplexHost({
+            binaryPath,
+            cwd,
+            environment: { PATH: (yield* HostProcess.Environment).PATH },
+          });
+          const first = yield* host.openChannel();
+          const second = yield* host.openChannel();
+          const events: string[] = [];
+          first.onNotification(({ method }) => events.push(method));
+          yield* first.request("turn/start", {});
+          assert.deepEqual(events, ["turn/completed"]);
+          const failure = yield* first.request("session/read", {}).pipe(Effect.asVoid, Effect.flip);
+          assert.equal(failure.operation, "session/read");
+          assert.equal(failure.code, "frame_too_large");
+          for (const channel of [first, second]) {
+            assert.deepEqual(yield* channel.request("config/read", {}), {
+              channelId: channel.channelId,
+            });
+          }
+          const closed = yield* first.request("turn/steer", {}).pipe(Effect.asVoid, Effect.flip);
+          assert.include(closed.detail, "exceeds");
+          assert.deepEqual(yield* second.request("config/read", {}), {
+            channelId: second.channelId,
+          });
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("sends saved images inline without exposing the T3 attachment path", () =>
+    Effect.gen(function* () {
+      const providerHost = yield* ProviderHost;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bytes = Buffer.from("iVBORw0KGgo=", "base64");
+      const image = ChatImageAttachment.make({
+        id: ChatAttachmentId.make("screenshot"),
+        type: "image",
+        name: "scan.jpg",
+        mimeType: "image/jpeg",
+        sizeBytes: bytes.length,
+      });
+      const path = providerHost.resolveAttachmentPath(image)!;
+      yield* fileSystem.writeFile(path, bytes);
+      const blocks = buildVibeContentBlocks({
+        providerHost,
+        fileSystem,
+        message: {
+          messageId: MessageId.make("image-message"),
+          text: "Read this",
+          attachments: [image],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      assert.deepStrictEqual(yield* blocks, [
+        { type: "text", text: "Read this" },
+        {
+          type: "image",
+          attachment: {
+            source: { kind: "inline", data: "iVBORw0KGgo=" },
+            alias: "scan.jpg",
+            mimeType: "image/png",
+          },
+        },
+      ]);
+      yield* fileSystem.remove(path);
+      assert.strictEqual((yield* Effect.flip(blocks)).reason, "attachment_unreadable");
+    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("steers without interrupting the turn and streams JSON Patch deltas", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host, fake } = yield* makeFakeVibeHost({
+          autoReply: false,
+          onTurnSteer: ({ turnId, text, fake: f }) => {
+            const msgId = "entry-assistant-1";
+            f.emitNotification("history/entryAdded", {
+              sessionId: f.sessionId(),
+              turnId,
+              entry: {
+                id: msgId,
+                sessionId: f.sessionId(),
+                turnId,
+                type: "message",
+                role: "assistant",
+                content: [{ type: "text", text: "Hello " }],
+                generationStatus: "in_progress",
+              },
+            });
+            f.emitNotification("history/entryUpdated", {
+              sessionId: f.sessionId(),
+              turnId,
+              entryId: msgId,
+              patch: [
+                { op: "append", path: "/content/0/text", value: `steered: ${text}` },
+                { op: "replace", path: "/generationStatus", value: "completed" },
+              ],
+            });
+            f.emitNotification("session/statsUpdated", {
+              sessionId: f.sessionId(),
+              stats: {
+                contextTokens: 12345,
+                lastTurnPromptTokens: 300,
+                lastTurnCachedTokens: 120,
+                lastTurnCompletionTokens: 40,
+              },
+              contextWindow: 262144,
+            });
+            f.emitNotification("turn/completed", {
+              sessionId: f.sessionId(),
+              turn: { id: turnId, sessionId: f.sessionId(), status: "completed" },
+            });
+          },
+        });
+
+        const instanceId = ProviderInstanceId.make("vibe-native");
+        const adapter = yield* makeVibeAdapter({ instanceId, host });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        const turn = yield* thread.startTurn("Start working");
+        yield* turn.steer("Focus on tests");
+        const terminal = yield* turn.awaitTerminal();
+
+        assert.equal(terminal.status, "completed");
+        assert.isFalse(fake.requests.some((r) => r.method === "turn/interrupt"));
+        assert.deepEqual(
+          client.eventsOf("steer.updated").map((event) => event.status),
+          ["pending", "completed"],
+        );
+        assert.equal(client.assistantText(turn), "Hello steered: Focus on tests");
+        assert.deepInclude(
+          client.eventsOf("provider_turn.updated").at(-1)?.providerTurn.tokenUsage,
+          {
+            usedTokens: 12345,
+            maxTokens: 262144,
+            inputTokens: 300,
+            cachedInputTokens: 120,
+            outputTokens: 40,
+          },
+        );
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("changes the model for this session without changing Vibe defaults", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host, fake } = yield* makeFakeVibeHost();
+        const instanceId = ProviderInstanceId.make("vibe-native");
+        const adapter = yield* makeVibeAdapter({ instanceId, host });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        yield* thread.applyModel({
+          instanceId,
+          model: "other-model",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        });
+        const write = fake.requests.find((r) => r.method === "config/model/write");
+        assert.deepInclude(write?.params, { sessionOnly: true, modelAlias: "other-model" });
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+});

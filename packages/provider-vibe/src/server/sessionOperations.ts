@@ -1,0 +1,160 @@
+import type {
+  OrchestrationV2ProviderThread,
+  OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  isProviderNativeImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+} from "@t3tools/provider-core/server/attachmentPrompt";
+import { vibeApprovalPolicyForRuntimeMode, VibeSessionOpenResult } from "./protocol.ts";
+import { buildSnapshotMessages, VIBE_DRIVER_KIND } from "./sessionProjector.ts";
+
+const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
+type RpcCaller = (
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs?: number,
+) => Effect.Effect<unknown, ProviderAdapter.ProviderAdapterProtocolError>;
+
+const protocolError = (detail: string, cause?: unknown) =>
+  new ProviderAdapter.ProviderAdapterProtocolError({
+    driver: VIBE_DRIVER_KIND,
+    detail,
+    ...(cause === undefined ? {} : { cause }),
+  });
+
+export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(function* (input: {
+  readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
+  readonly providerHost: ProviderHost.ProviderHost["Service"];
+  readonly fileSystem: FileSystem.FileSystem;
+}) {
+  const blocks: Array<Record<string, unknown>> = [];
+  const nonImageAttachments = input.message.attachments.filter(
+    (attachment) => !isProviderNativeImageAttachment(attachment),
+  );
+  const userText = yield* providerMessageTextWithAttachmentPaths({
+    text: input.message.text,
+    attachments: nonImageAttachments,
+    resolveAttachmentPath: input.providerHost.resolveAttachmentPath,
+    resolveExtractedTextPath: input.providerHost.resolveExtractedTextPath,
+  });
+  if (userText.trim().length > 0 || input.message.attachments.length === 0) {
+    blocks.push({ type: "text", text: userText });
+  }
+  for (const attachment of input.message.attachments) {
+    if (!isProviderNativeImageAttachment(attachment)) continue;
+    const resolvedPath = input.providerHost.resolveAttachmentPath(attachment);
+    const unreadable = (cause?: unknown) =>
+      new ProviderAdapter.ProviderAdapterProtocolError({
+        driver: VIBE_DRIVER_KIND,
+        detail: `Failed to read attachment '${attachment.id}'`,
+        reason: "attachment_unreadable",
+        cause,
+      });
+    if (!resolvedPath) return yield* unreadable();
+    const bytes = yield* input.fileSystem.readFile(resolvedPath).pipe(Effect.mapError(unreadable));
+    blocks.push({
+      type: "image",
+      attachment: {
+        source: { kind: "inline", data: Buffer.from(bytes).toString("base64") },
+        alias: attachment.name?.trim() || "image",
+        mimeType: imageMimeTypeFromBytes(bytes) ?? attachment.mimeType,
+      },
+    });
+  }
+  if (blocks.length === 0) blocks.push({ type: "text", text: "" });
+  return blocks;
+});
+
+export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(function* (input: {
+  readonly cwd: string;
+  readonly threadId: ThreadId;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
+  readonly mcpSessions: McpProviderSessions.McpProviderSessions["Service"];
+}) {
+  const mcpSession = yield* input.mcpSessions.read(input.threadId);
+  // Vibe pools HTTP clients by URL even when their Authorization headers differ.
+  const endpoint = mcpSession ? new URL(mcpSession.endpoint) : undefined;
+  if (mcpSession && endpoint) endpoint.searchParams.set("t3Session", mcpSession.providerSessionId);
+  const mcpServers =
+    mcpSession && endpoint
+      ? [
+          {
+            transport: "streamable-http",
+            name: "t3-code",
+            url: endpoint.href,
+            headers: { Authorization: mcpSession.authorizationHeader },
+          },
+        ]
+      : [];
+  const approvalPolicy = vibeApprovalPolicyForRuntimeMode(input.runtimePolicy.runtimeMode);
+  const extraRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
+  const workspaceFolders = input.runtimePolicy.workspace?.folders.map((f) => f.path) ?? [];
+  return {
+    cwd: input.cwd,
+    ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
+    ...(extraRoots.length > 0 ? { accessRoots: extraRoots } : {}),
+    approvalPolicy,
+    ...(mcpServers.length > 0 ? { mcpServers } : {}),
+  };
+});
+
+export const readVibeThreadSnapshot = Effect.fn("VibeOps.readThreadSnapshot")(function* (input: {
+  readonly rpc: RpcCaller;
+  readonly nativeSessionId: string;
+  readonly current: OrchestrationV2ProviderThread;
+  readonly fallbackThreadId: ThreadId;
+  readonly instanceId: ProviderInstanceId;
+  readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
+}): Effect.fn.Return<
+  ProviderAdapter.ProviderAdapterThreadSnapshot,
+  ProviderAdapter.ProviderAdapterError
+> {
+  const pages: Array<ReadonlyArray<Record<string, unknown>>> = [];
+  const seen = new Set<string>();
+  let cursor: string | null | undefined;
+  do {
+    const read = yield* input
+      .rpc("session/read", {
+        sessionId: input.nativeSessionId,
+        history: { limit: 500, ...(cursor ? { cursor } : {}) },
+      })
+      .pipe(
+        Effect.flatMap(decodeSessionOpen),
+        Effect.mapError((cause) => protocolError("Could not read Vibe session history", cause)),
+      );
+    if (read.state.session.id !== input.nativeSessionId)
+      return yield* protocolError("Unexpected Vibe session");
+    pages.push(read.state.history ?? []);
+    cursor = read.state.historyBeforeCursor;
+    if (cursor && seen.has(cursor)) return yield* protocolError("Repeated Vibe history cursor");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  const history = pages.reverse().flat();
+  const time = yield* DateTime.now;
+  return {
+    providerThread: input.current,
+    messages: buildSnapshotMessages({
+      history,
+      current: input.current,
+      fallbackThreadId: input.fallbackThreadId,
+      instanceId: input.instanceId,
+      idAllocator: input.idAllocator,
+      time,
+    }),
+    runtimeRequests: input.runtimeRequests,
+    providerPayload: history,
+  };
+});
