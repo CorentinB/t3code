@@ -17,7 +17,7 @@ import {
   type OrchestrationV2TurnItem,
   type OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -179,6 +179,23 @@ export interface EntryBaseFields {
 
 const decodeUserQuestionRequest = Schema.decodeUnknownOption(VibeUserQuestionRequest);
 
+// Vibe keeps abandoned completion text visible but excludes it from the model's context.
+function discardedMessageStatus(entry: Record<string, unknown>) {
+  const outcome = asRecord(entry.outcome);
+  if (outcome?.type !== "discarded") return undefined;
+  if (entry.role === "assistant") {
+    if (outcome.cause === "interrupt") return "interrupted";
+    if (outcome.cause === "failure") return "failed";
+  }
+  return "cancelled";
+}
+
+export function entryTime(value: unknown, fallback: DateTime.Utc) {
+  return typeof value === "number"
+    ? Option.getOrElse(DateTime.make(value), () => fallback)
+    : fallback;
+}
+
 export function projectHistoryEntryEvents(input: {
   readonly entry: Record<string, unknown>;
   readonly base: EntryBaseFields;
@@ -198,11 +215,9 @@ export function projectHistoryEntryEvents(input: {
   const events: ProviderAdapter.ProviderAdapterEvent[] = [];
 
   if (type === "message" && asString(entry.role) === "assistant") {
-    const discarded = asRecord(entry.outcome)?.type === "discarded";
-    const text = discarded ? "" : extractMessageText(entry);
-    const status: OrchestrationV2TurnItemStatus = discarded
-      ? "cancelled"
-      : (input.forcedStatus ?? (isCompleted ? "completed" : "running"));
+    const discarded = discardedMessageStatus(entry);
+    const text = discarded === "cancelled" ? "" : extractMessageText(entry);
+    const status = discarded ?? input.forcedStatus ?? (isCompleted ? "completed" : "running");
     const streaming = status === "running";
     const messageId = idAllocator.derive.messageFromProviderItem({
       driver: VIBE_DRIVER_KIND,
@@ -587,8 +602,9 @@ export function buildSnapshotMessages(input: {
 }): ReadonlyArray<OrchestrationV2ConversationMessage> {
   const messages: OrchestrationV2ConversationMessage[] = [];
   for (const entry of input.history) {
-    if (asString(entry.type) !== "message" || asRecord(entry.outcome)?.type === "discarded")
-      continue;
+    if (entry.type !== "message") continue;
+    const discarded = discardedMessageStatus(entry);
+    if (discarded === "cancelled") continue;
     const role = asString(entry.role);
     if (role !== "assistant" && role !== "user") continue;
     const entryId = asString(entry.id);
@@ -605,11 +621,11 @@ export function buildSnapshotMessages(input: {
       role,
       text: extractMessageText(entry),
       attachments: [],
-      streaming: asString(entry.generationStatus) !== "completed",
+      streaming: !discarded && entry.generationStatus !== "completed",
       createdBy: role === "assistant" ? "agent" : "user",
       creationSource: "provider",
-      createdAt: input.time,
-      updatedAt: input.time,
+      createdAt: entryTime(entry.createdAt, input.time),
+      updatedAt: entryTime(entry.updatedAt, input.time),
     });
   }
   return messages;

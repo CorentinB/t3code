@@ -97,6 +97,7 @@ const rootConfigTestPackages = new Set([
   "packages/provider-opencode",
   "packages/provider-pi",
   "packages/provider-testing",
+  "packages/provider-vibe",
   "packages/secret-provider-core",
   "packages/secret-provider-onepassword",
   "packages/shared",

@@ -57,6 +57,79 @@ describe("VibeAdapter", () => {
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
+  it.effect(
+    "keeps interrupted assistant text live and in history, but drops superseded drafts",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const partial = {
+            id: "partial",
+            type: "message",
+            role: "assistant",
+            generationStatus: "in_progress",
+            content: [{ type: "text", text: "First paragraph" }],
+          };
+          const outcome = { type: "discarded", cause: "interrupt" };
+          const { host } = yield* makeFakeVibeHost({
+            onTurnStart: ({ fake, turnId }) =>
+              fake.emitNotification("history/entryAdded", {
+                sessionId: fake.sessionId(),
+                turnId,
+                entry: partial,
+              }),
+            onTurnInterrupt: ({ fake, turnId }) => {
+              const sessionId = fake.sessionId();
+              fake.emitNotification("history/entryUpdated", {
+                sessionId,
+                turnId,
+                entryId: partial.id,
+                patch: [
+                  { op: "replace", path: "/generationStatus", value: "completed" },
+                  { op: "add", path: "/outcome", value: outcome },
+                ],
+              });
+              fake.emitNotification("turn/completed", {
+                sessionId,
+                turn: { id: turnId, sessionId, status: "interrupted" },
+              });
+            },
+            onRequest: ({ method, params }) =>
+              method === "session/read"
+                ? {
+                    state: {
+                      session: { id: params.sessionId },
+                      history: [
+                        { ...partial, id: "draft", outcome: { type: "discarded", cause: "retry" } },
+                        { ...partial, outcome, generationStatus: "completed" },
+                      ],
+                    },
+                  }
+                : undefined,
+          });
+          const adapter = yield* makeVibeAdapter({
+            instanceId: ProviderInstanceId.make("vibe"),
+            host,
+          });
+          const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const thread = yield* client.ensureThread();
+          const turn = yield* thread.startTurn("start");
+          const before = yield* client.awaitEventOf("message.updated", (e) => e.message.streaming);
+          yield* turn.interrupt();
+          assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+          const after = client.eventsOf("message.updated").at(-1)?.message;
+          assert.equal(after?.id, before.message.id);
+          assert.equal(after?.text, "First paragraph");
+          assert.isFalse(after?.streaming);
+          const snapshot = yield* client.session.readThreadSnapshot({
+            providerThread: thread.currentProviderThread(),
+          });
+          assert.deepEqual(
+            snapshot.messages.map((m) => m.text),
+            ["First paragraph"],
+          );
+        }),
+      ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
   it.effect("reads older history in order and ignores a child terminal on the parent channel", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -175,6 +248,7 @@ describe("VibeAdapter", () => {
           const nativeId = "vibe-test-turn-1";
           const entry = {
             id: "answer",
+            createdAt: 1_760_000_000_000,
             sessionId,
             turnId: nativeId,
             type: "message",
@@ -208,6 +282,15 @@ describe("VibeAdapter", () => {
                   turns: [{ sessionId, id: nativeId, status: "in_progress" }],
                   history: [
                     {
+                      id: "already-shown",
+                      sessionId,
+                      turnId: nativeId,
+                      type: "message",
+                      role: "assistant",
+                      generationStatus: "completed",
+                      content: [{ type: "text", text: "Previous step" }],
+                    },
+                    {
                       id: "cmd",
                       sessionId,
                       turnId: nativeId,
@@ -239,6 +322,7 @@ describe("VibeAdapter", () => {
             providerThread: thread.currentProviderThread(),
             restartContinuationRunId: restart,
             restartNativeTurnId: nativeId,
+            restartCompletedItemIds: new Set(["already-shown"]),
           });
           const restored = yield* next.ensureThread({ existingProviderThread: resumed });
           const turn = yield* restored.startTurn("Continue", {
@@ -259,7 +343,9 @@ describe("VibeAdapter", () => {
           assert.notEqual(started.id, first.id);
           assert.equal((yield* turn.awaitTerminal()).status, "completed");
           assert.equal(next.assistantText(turn), "Recovered answer");
-          assert.equal(next.eventsOf("message.updated").at(-1)?.message.id, before.message.id);
+          const reply = next.eventsOf("message.updated").at(-1)?.message;
+          assert.equal(reply?.createdAt.epochMilliseconds, entry.createdAt);
+          assert.equal(reply?.id, before.message.id);
           assert.isTrue(
             next
               .eventsOf("turn_item.updated")
@@ -298,11 +384,20 @@ describe("VibeAdapter", () => {
                     history: [
                       {
                         type: "message",
+                        id: "first",
+                        turnId: "done",
+                        role: "assistant",
+                        generationStatus: "completed",
+                        content: [{ type: "text", text: "Before the tool" }],
+                      },
+                      { type: "effect", id: "tool", turnId: "done", generationStatus: "completed" },
+                      {
+                        type: "message",
                         id: "answer",
                         role: "assistant",
                         turnId: "done",
                         generationStatus: "completed",
-                        outcome: { type: "discarded" },
+                        outcome: { type: "discarded", cause: "retry" },
                         content: [{ type: "text", text: "Discarded draft" }],
                       },
                     ],
@@ -330,9 +425,14 @@ describe("VibeAdapter", () => {
             restartContinuationOfRunId: RunId.make("source"),
           });
           assert.equal(result.terminal.status, "completed");
-          assert.equal(
-            next.assistantText(result.turn),
-            id === "done" ? "Finished before reconnect" : "Hello from fake Vibe",
+          assert.deepEqual(
+            next
+              .eventsOf("message.updated")
+              .map((e) => e.message.text)
+              .filter(Boolean),
+            id === "done"
+              ? ["Before the tool", "Finished before reconnect"]
+              : ["Hello from fake Vibe"],
           );
         }
         assert.lengthOf(
@@ -387,23 +487,55 @@ describe("VibeAdapter", () => {
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("stops a session when Vibe starts work but its turn/start response is lost", () =>
+  it.effect("stops a session when Vibe starts work but does not confirm the turn", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { host, fake } = yield* makeFakeVibeHost({
-          onRequest: ({ method, fake }) => {
-            if (method !== "turn/start") return;
-            const sessionId = fake.sessionId();
-            fake.emitNotification("turn/started", {
-              sessionId,
-              turn: { sessionId, id: "lost", status: "in_progress" },
-            });
-            return new VibeMultiplexError({
-              operation: method,
-              detail: "No response",
-              code: "timeout",
-            });
-          },
+        for (const code of ["timeout", "internal_error"]) {
+          const { host, fake } = yield* makeFakeVibeHost({
+            onRequest: ({ method, fake }) => {
+              if (method !== "turn/start") return;
+              const sessionId = fake.sessionId();
+              fake.emitNotification("turn/started", {
+                sessionId,
+                turn: { sessionId, id: "lost", status: "in_progress" },
+              });
+              return new VibeMultiplexError({
+                operation: method,
+                detail: "Failed after start",
+                code,
+              });
+            },
+          });
+          const adapter = yield* makeVibeAdapter({
+            instanceId: ProviderInstanceId.make("vibe"),
+            host,
+          });
+          const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const thread = yield* client.ensureThread();
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("work"))));
+          assert.deepEqual(fake.requests.at(-1), {
+            method: "session/stop",
+            params: { sessionId: fake.sessionId() },
+          });
+          assert.isTrue(Exit.isFailure(yield* client.awaitStreamExit()));
+        }
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("marks a handoff unsent only if Vibe refused the injection itself", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let refuse = "session/context/inject";
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method }) =>
+            method === refuse
+              ? new VibeMultiplexError({
+                  operation: method,
+                  code: "invalid_params",
+                  detail: "Refused",
+                })
+              : undefined,
         });
         const adapter = yield* makeVibeAdapter({
           instanceId: ProviderInstanceId.make("vibe"),
@@ -411,16 +543,19 @@ describe("VibeAdapter", () => {
         });
         const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
         const thread = yield* client.ensureThread();
-        assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("work"))));
-        assert.deepEqual(fake.requests.at(-1), {
-          method: "session/stop",
-          params: { sessionId: fake.sessionId() },
-        });
-        assert.isTrue(Exit.isFailure(yield* client.awaitStreamExit()));
+        const send = thread
+          .startTurn("context\nnew message", { inlineContextLength: 8 })
+          .pipe(Effect.flip);
+        const rejectedContext = yield* send;
+        assert(rejectedContext._tag === "ProviderAdapterTurnStartError");
+        assert.isTrue(rejectedContext.refusedBeforePrompt);
+        refuse = "turn/start";
+        const rejectedTurn = yield* send;
+        assert(rejectedTurn._tag === "ProviderAdapterTurnStartError");
+        assert.isUndefined(rejectedTurn.refusedBeforePrompt);
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
-
   it.effect("ends the event stream when an idle daemon exits so the session can reopen", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -657,7 +792,6 @@ lines.on("line", line => {
               operation: method,
               detail: "Rejected",
               code: "conflict",
-              rejected: true,
             });
           },
           onTurnStart: ({ turnId, fake }) => {

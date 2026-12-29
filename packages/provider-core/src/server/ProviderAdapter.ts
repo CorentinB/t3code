@@ -1005,6 +1005,8 @@ export interface ProviderAdapterSessionRuntime {
     readonly restartContinuationRunId?: RunId;
     /** A resumed session may already have finished this turn before the server reconnects. */
     readonly restartNativeTurnId?: string;
+    /** Native items already complete on the interrupted run retain their original owner. */
+    readonly restartCompletedItemIds?: ReadonlySet<string>;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterError>;
   /**
    * How a native subagent's first run since `startedAt` ended, waiting for it if it still runs.

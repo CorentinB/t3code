@@ -95,6 +95,14 @@ describe("provider-vibe usage", () => {
         const partial = yield* vibeUsageReader.scan(input);
         assert.strictEqual(partial[0]?.status, "partial");
         assert.strictEqual(partial[0]?.files?.length, 1);
+        const refreshing = yield* vibeUsageReader.scan({ ...input, fromMemory: true });
+        assert.deepEqual(refreshing[0]?.files, partial[0]?.files);
+        const later = yield* vibeUsageReader.scan({
+          ...input,
+          fromMemory: true,
+          windowStartMs: 1_770_000_000_001,
+        });
+        assert.deepEqual(later[0]?.files, []);
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );

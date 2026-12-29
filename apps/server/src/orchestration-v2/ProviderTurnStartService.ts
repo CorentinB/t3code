@@ -3175,6 +3175,26 @@ export const layer: Layer.Layer<
             retryRunId: run.id,
           });
         }
+        const restartTurn =
+          run.restartContinuationOfRunId !== undefined &&
+          cutTurn?.turn.nativeTurnRef?.strength === "strong"
+            ? cutTurn
+            : undefined;
+        const restartCompletedItemIds = new Set<string>();
+        if (restartTurn) {
+          const { turnItems } = yield* projectionStore.getThreadRecords(
+            projection.thread.id,
+            ["turnItems"],
+            {
+              turnItemRunId: restartTurn.run.id,
+              turnItemStatuses: ["completed", "failed"],
+            },
+          );
+          for (const item of turnItems) {
+            if (item.providerTurnId === restartTurn.turn.id && item.nativeItemRef?.nativeId)
+              restartCompletedItemIds.add(item.nativeItemRef.nativeId);
+          }
+        }
         const resumed = yield* Effect.result(
           uncertainDelivery ||
             (nativeSessionLacksKeptTurns && !nativeSessionUnprompted) ||
@@ -3202,8 +3222,8 @@ export const layer: Layer.Layer<
                   ? {}
                   : {
                       restartContinuationRunId: run.id,
-                      ...(cutTurn?.turn.nativeTurnRef?.strength === "strong"
-                        ? { restartNativeTurnId: cutTurn.nativeTurnId }
+                      ...(restartTurn
+                        ? { restartNativeTurnId: restartTurn.nativeTurnId, restartCompletedItemIds }
                         : {}),
                     }),
               }),
