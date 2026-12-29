@@ -1,6 +1,6 @@
 import { ModelCapabilities } from "@t3tools/contracts/model";
 import { ServerProviderModel } from "@t3tools/contracts/server";
-import { createModelCapabilities, getProviderOptionDescriptors } from "@t3tools/shared/model";
+import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { VibeChannel } from "./stdioHost.ts";
@@ -48,19 +48,6 @@ export function vibeModelCapabilities(
       },
     ],
   });
-}
-
-export function resolveVibeReasoningEffort(
-  capabilities: ModelCapabilities | null | undefined,
-  effort: string | undefined,
-): string | undefined {
-  if (!capabilities) return undefined;
-  const descriptor = getProviderOptionDescriptors({
-    caps: capabilities,
-    selections: effort ? [{ id: "reasoningEffort", value: effort }] : undefined,
-  }).find((entry) => entry.id === "reasoningEffort");
-  if (descriptor?.type !== "select") return undefined;
-  return descriptor.options.find((option) => option.id === descriptor.currentValue)?.id;
 }
 
 function buildVibeModelCatalog(config: VibeConfigReadResult["config"]): VibeModelCatalogResult {

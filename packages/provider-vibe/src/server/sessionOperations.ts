@@ -173,7 +173,6 @@ export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
       Effect.flatMap(decodeHistoryPage),
       Effect.mapError((cause) => protocolError("Could not read older Vibe history", cause)),
     );
-    if (!page.items.length) return yield* protocolError("Incomplete Vibe history");
     pages.push(page.items);
     cursor = page.nextCursor;
   }
@@ -186,12 +185,12 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   args: ProviderAdapter.ProviderAdapterRollbackThreadInput,
 ) {
   const history = yield* readVibeHistory(rpc, sessionId);
-  const prompts = history.filter(
-    (e) => e.type === "message" && e.role === "user" && e.source === "turn_start",
-  );
   const target = args.target;
   const kept = target.type === "provider_turn" ? target.providerTurn : undefined;
-  const index = kept ? prompts.findIndex((e) => e.turnId === kept.nativeTurnRef?.nativeId) : -1;
+  const keptId = kept?.nativeTurnRef?.nativeId;
+  const isPrompt = (e: Record<string, unknown>) =>
+    e.type === "message" && e.role === "user" && e.source === "turn_start";
+  const index = kept ? history.findIndex((e) => e.turnId === keptId && isPrompt(e)) : -1;
   if (
     kept &&
     (kept.providerThreadId !== args.providerThread.id ||
@@ -200,16 +199,17 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
       index < 0)
   )
     return yield* protocolError("Could not identify the Vibe turn to keep");
-  const drop = prompts[index + 1];
+  const dropIndex = history.findIndex(
+    (e, i) =>
+      i > index &&
+      e.type === "message" &&
+      (e.role === "user" || e.role === "assistant") &&
+      (!kept || e.turnId !== keptId),
+  );
   // T3 may retry after Vibe rewound successfully but file restoration failed.
-  if (!drop) {
-    if (
-      !kept &&
-      history.some((e) => e.type === "message" && (e.role === "user" || e.role === "assistant"))
-    )
-      return yield* protocolError("Missing Vibe turn boundary");
-    return history;
-  }
+  if (dropIndex < 0) return history;
+  const drop = history[dropIndex];
+  if (!drop || !isPrompt(drop)) return yield* protocolError("Missing Vibe turn boundary");
   const entryId = asString(drop.id);
   if (
     !entryId ||
@@ -234,7 +234,7 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   );
   if (state.session.id !== sessionId || state.history?.some((e) => e.id === entryId))
     return yield* protocolError("Vibe did not confirm the requested rewind");
-  return history.slice(0, history.indexOf(drop));
+  return history.slice(0, dropIndex);
 });
 
 export function vibeThreadSnapshot(input: {

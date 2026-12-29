@@ -60,6 +60,27 @@ describe("provider-vibe usage", () => {
           }),
         );
 
+        for (const [id, model] of [
+          ["child-a", null],
+          ["child-b", "other"],
+        ] as const) {
+          const child = path.join(path.dirname(sessionDir), id);
+          yield* fs.makeDirectory(child);
+          yield* fs.writeFileString(
+            path.join(child, "listing-summary.json"),
+            JSON.stringify({
+              entry: {
+                session: {
+                  id,
+                  rootSessionId: "sess-abc",
+                  updatedAt: 1_770_000_000_000,
+                  tokenUsage: { outputTokens: 7 },
+                },
+                metadata: { active_model: model },
+              },
+            }),
+          );
+        }
         const empty = path.join(path.dirname(sessionDir), "unused");
         yield* fs.makeDirectory(path.join(path.dirname(sessionDir), "still-starting"));
         yield* fs.writeFileString(path.join(path.dirname(sessionDir), "index"), "");
@@ -83,8 +104,14 @@ describe("provider-vibe usage", () => {
         const scans = yield* vibeUsageReader.scan(input);
         assert.strictEqual(scans.length, 1);
         assert.strictEqual(scans[0]?.status, "ok");
-        assert.strictEqual(scans[0]?.files?.length, 1);
-        assert.strictEqual(scans[0]?.files?.[0]?.records[0]?.sessionId, "sess-abc");
+        assert.sameDeepMembers(
+          scans[0]?.files?.flatMap((f) => f.records.map((r) => [r.sessionId, r.model])) ?? [],
+          [
+            ["sess-abc", "mistral/devstral-2"],
+            ["child-a", "mistral/devstral-2"],
+            ["child-b", "other"],
+          ],
+        );
         const other = path.join(path.dirname(sessionDir), "partial");
         yield* fs.makeDirectory(other);
         yield* fs.writeFileString(path.join(other, "listing-summary.json"), "{");
@@ -94,7 +121,7 @@ describe("provider-vibe usage", () => {
         assert.deepEqual(cached[0]?.files, scans[0]?.files);
         const partial = yield* vibeUsageReader.scan(input);
         assert.strictEqual(partial[0]?.status, "partial");
-        assert.strictEqual(partial[0]?.files?.length, 1);
+        assert.strictEqual(partial[0]?.files?.length, 3);
         const refreshing = yield* vibeUsageReader.scan({ ...input, fromMemory: true });
         assert.deepEqual(refreshing[0]?.files, partial[0]?.files);
         const later = yield* vibeUsageReader.scan({

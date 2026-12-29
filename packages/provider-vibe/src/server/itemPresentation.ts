@@ -29,7 +29,7 @@ export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV
     case "blocked":
       return "running";
     case "completed":
-      return "completed";
+      return asRecord(state?.display)?.success === false ? "failed" : "completed";
     case "skipped":
     case "cancelled":
       return "cancelled";

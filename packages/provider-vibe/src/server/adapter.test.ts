@@ -12,6 +12,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -194,7 +195,9 @@ describe("VibeAdapter", () => {
             onRequest: ({ method, params }) => {
               const session = { id: params.sessionId };
               if (method === "session/history/list") {
-                assert.equal((params.page as { cursor: string }).cursor, "second");
+                const { cursor } = params.page as { cursor: string };
+                if (cursor === "filtered") return { items: [], nextCursor: "second" };
+                assert.equal(cursor, "second");
                 return { items: history.slice(0, 2), nextCursor: null };
               }
               if (method === "session/read")
@@ -202,7 +205,7 @@ describe("VibeAdapter", () => {
                   state: {
                     session,
                     history: history.length > 2 ? history.slice(-1) : history,
-                    historyBeforeCursor: history.length > 2 ? "second" : null,
+                    historyBeforeCursor: history.length > 2 ? "filtered" : null,
                   },
                 };
               if (method === "session/rewind") {
@@ -269,6 +272,9 @@ describe("VibeAdapter", () => {
             retried.messages.map((m) => m.text),
             ["first", "steer"],
           );
+          history.push({ id: "orphan", type: "message", role: "assistant", turnId: "later" });
+          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback(target))));
+          history.pop();
           const empty = yield* thread.rollback();
           assert.deepEqual(empty.messages, []);
           assert.deepEqual((yield* thread.rollback()).messages, []);
@@ -399,8 +405,12 @@ describe("VibeAdapter", () => {
                       turnId: nativeId,
                       type: "effect",
                       generationStatus: "completed",
-                      detail: { kind: "shell", input: { command: "echo hello" } },
-                      state: { status: "completed", outputText: "hello" },
+                      detail: { kind: "shell", input: { command: "cat missing" } },
+                      state: {
+                        status: "completed",
+                        display: { success: false },
+                        outputText: "not found",
+                      },
                     },
                     entry,
                   ],
@@ -453,7 +463,7 @@ describe("VibeAdapter", () => {
             next
               .eventsOf("turn_item.updated")
               .some(
-                (e) => e.turnItem.type === "command_execution" && e.turnItem.status === "completed",
+                (e) => e.turnItem.type === "command_execution" && e.turnItem.status === "failed",
               ),
           );
           assert.lengthOf(next.terminals(), 1);
@@ -721,6 +731,43 @@ describe("VibeAdapter", () => {
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
+  it.effect("refuses a thinking level overridden before the catalog loads", () =>
+    Effect.gen(function* () {
+      const { host, fake } = yield* makeFakeVibeHost({
+        onRequest: ({ method }) =>
+          method === "runtime/read"
+            ? {
+                runtime: {
+                  activeApprovalPolicy: { name: "ask" },
+                  bypassToolPermissions: false,
+                  config: { activeModel: { alias: "custom", thinking: "off" } },
+                },
+              }
+            : undefined,
+      });
+      const instanceId = ProviderInstanceId.make("vibe");
+      const adapter = yield* makeVibeAdapter({
+        instanceId,
+        host,
+        modelCatalog: Effect.succeed([]),
+      });
+      const client = yield* AdapterHarness.open(adapter, {
+        modelSelection: {
+          instanceId,
+          model: "custom",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      });
+      const result = yield* Effect.exit(client.ensureThread());
+      assert.equal(
+        fake.requests.find((r) => r.method === "session/start")?.params.reasoningEffort,
+        "high",
+      );
+      assert.isTrue(Exit.isFailure(result));
+      assert.include(String(result), "thinking level");
+    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
   it.effect("refuses a model imposed by the agent before the session has a model pin", () =>
     Effect.gen(function* () {
       const { host } = yield* makeFakeVibeHost({
@@ -943,16 +990,57 @@ lines.on("line", line => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("stops a running turn and waits for its background work to settle", () =>
+  it.effect("interrupts a turn even while Vibe is processing a steer", () =>
     Effect.gen(function* () {
+      const { host } = yield* makeFakeVibeHost({ autoReply: false });
+      const pending = yield* Deferred.make<void>();
+      const adapter = yield* makeVibeAdapter({
+        instanceId: ProviderInstanceId.make("vibe"),
+        host: {
+          openChannel: (options) =>
+            host.openChannel(options).pipe(
+              Effect.map((channel) => ({
+                ...channel,
+                request: (method, params, timeout) =>
+                  method === "turn/steer"
+                    ? Deferred.succeed(pending, undefined).pipe(Effect.andThen(Effect.never))
+                    : channel.request(method, params, timeout),
+              })),
+            ),
+        },
+      });
+      const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+      const thread = yield* client.ensureThread();
+      const turn = yield* thread.startTurn("work");
+      yield* turn.awaitStarted();
+      yield* Effect.forkChild(turn.steer("more"));
+      yield* Deferred.await(pending);
+      yield* turn.interrupt({ requestRuntimeRestart: true });
+      assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("stops background work before the turn ends and allows retry after timeout", () =>
+    Effect.gen(function* () {
+      let settled = false;
       const { host, fake } = yield* makeFakeVibeHost({
         autoReply: false,
         onRequest: ({ method, params }) => {
+          if (method === "turn/interrupt") return { accepted: true };
           if (method === "session/backgroundProcess/stop")
             return { processId: params.processId, status: "stopped" };
           if (method === "session/subagents/interrupt")
             return { results: [{ sessionId: "child", outcome: "interrupted" }] };
-          if (method === "session/subagents/wait") return { settled: true, running: [] };
+          if (method === "session/subagents/wait") {
+            if (!settled) {
+              const sessionId = fake.sessionId();
+              fake.emitNotification("turn/completed", {
+                sessionId,
+                turn: { id: started.nativeTurnRef?.nativeId, sessionId, status: "interrupted" },
+              });
+            }
+            return { settled, running: settled ? [] : [{ sessionId: "child" }] };
+          }
         },
       });
       const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
@@ -960,6 +1048,28 @@ lines.on("line", line => {
       const thread = yield* client.ensureThread();
       const turn = yield* thread.startTurn("Build and check");
       const started = yield* turn.awaitStarted();
+      fake.emitNotification("session/snapshot", {
+        sessionId: "child",
+        state: {
+          session: { id: "child", rootSessionId: fake.sessionId() },
+          backgroundProcesses: [{ processId: "child-job", command: "watch", status: "running" }],
+        },
+      });
+      fake.sendServerRequest(1, "callback/call", {
+        callback: {
+          id: "approval",
+          sessionId: "child",
+          turnId: "child-turn",
+          type: "callback",
+          callbackId: "cb",
+          detail: {
+            kind: "approval",
+            effect: { kind: "shell", input: { command: "check" } },
+            choices: ["approve", "deny"],
+          },
+          state: { status: "open" },
+        },
+      });
       fake.emitNotification("session/snapshot", {
         sessionId: fake.sessionId(),
         state: {
@@ -969,14 +1079,35 @@ lines.on("line", line => {
       });
       const { providerThread } = yield* client.awaitEventOf(
         "provider_thread.updated",
-        (event) => event.providerThread.pendingBackgroundTasks?.length === 2,
+        (event) =>
+          event.providerThread.pendingBackgroundTasks?.some((t) => t.taskId === "job") === true,
       );
-      yield* client.session.interruptTurn({
-        providerThread,
-        providerTurnId: started.id,
-        requestRuntimeRestart: true,
-      });
+      assert.lengthOf(providerThread.pendingBackgroundTasks ?? [], 3);
+      const stop = () =>
+        client.session.interruptTurn({
+          providerThread,
+          providerTurnId: started.id,
+          requestRuntimeRestart: true,
+        });
+      const failure = yield* Effect.flip(stop());
+      assert.equal(failure._tag, "ProviderAdapterInterruptTimeoutError");
       assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+      assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
+      settled = true;
+      yield* stop();
+      assert.sameDeepMembers(
+        fake.requests
+          .filter((r) => r.method === "session/backgroundProcess/stop")
+          .map((r) => r.params),
+        [
+          { sessionId: fake.sessionId(), processId: "job" },
+          { sessionId: "child", processId: "child-job" },
+        ],
+      );
+      yield* client.awaitEventOf(
+        "runtime_request.updated",
+        (event) => event.runtimeRequest.status === "cancelled",
+      );
       assert.includeMembers(
         fake.requests.map((r) => r.method),
         [
@@ -1253,7 +1384,11 @@ lines.on("line", line => {
           options: [{ id: "reasoningEffort", value: "high" }],
         });
         const write = fake.requests.find((r) => r.method === "config/model/write");
-        assert.deepInclude(write?.params, { sessionOnly: true, modelAlias: "other-model" });
+        assert.deepInclude(write?.params, {
+          sessionOnly: true,
+          modelAlias: "other-model",
+          reasoningEffort: "high",
+        });
         yield* thread.turn("new model", { modelSelection: { instanceId, model: "other-model" } });
         assert.lengthOf(injections(), 2);
         assert.include(JSON.stringify(injections()[1]?.params.input), "other-model");

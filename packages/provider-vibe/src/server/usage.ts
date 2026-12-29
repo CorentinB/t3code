@@ -29,6 +29,8 @@ const VibeListingSummary = Schema.Struct({
     session_id: Schema.optional(Schema.String),
     session: Schema.Struct({
       id: Schema.optional(Schema.String),
+      rootSessionId: Schema.optional(Schema.NullOr(Schema.String)),
+      model: Schema.optional(Schema.NullOr(Schema.String)),
       createdAt: Schema.optional(Schema.Unknown),
       updatedAt: Schema.optional(Schema.Unknown),
       tokenUsage: Schema.optional(Schema.NullOr(VibeTokenUsage)),
@@ -80,11 +82,34 @@ function resolveTimestampMs(
   return parseTimestampMs(meta?.end_time) ?? parseTimestampMs(meta?.start_time);
 }
 
-export function parseVibeSessionUsage(input: {
+type SessionUsageInput = {
   readonly sessionDirName: string;
   readonly listing: typeof VibeListingSummary.Type;
   readonly meta?: typeof VibeSessionMeta.Type | undefined;
-}): UsageRecord | null {
+};
+
+function sessionIdentifier({ listing, meta, sessionDirName }: SessionUsageInput) {
+  return (
+    listing.entry.session.id?.trim() ||
+    listing.entry.session_id?.trim() ||
+    meta?.session_id?.trim() ||
+    sessionDirName
+  );
+}
+
+function sessionModel({ listing, meta }: SessionUsageInput) {
+  return (
+    meta?.config?.model_name?.trim() ||
+    listing.entry.metadata?.active_model?.trim() ||
+    meta?.config?.active_model?.trim() ||
+    listing.entry.session.model?.trim()
+  );
+}
+
+export function parseVibeSessionUsage(
+  input: SessionUsageInput,
+  rootModel?: string,
+): UsageRecord | null {
   const { listing, meta } = input;
 
   const usage = listing.entry.session.tokenUsage;
@@ -106,17 +131,8 @@ export function parseVibeSessionUsage(input: {
   const timestampMs = resolveTimestampMs(listing, meta);
   if (timestampMs === null) return null;
 
-  const sessionId =
-    listing.entry.session.id?.trim() ||
-    listing.entry.session_id?.trim() ||
-    meta?.session_id?.trim() ||
-    input.sessionDirName;
-
-  const rawModel =
-    meta?.config?.model_name?.trim() ||
-    listing.entry.metadata?.active_model?.trim() ||
-    meta?.config?.active_model?.trim() ||
-    "mistral-vibe";
+  const sessionId = sessionIdentifier(input);
+  const rawModel = sessionModel(input) || rootModel || "mistral-vibe";
 
   return {
     provider: "vibe",
@@ -216,7 +232,8 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         }
 
         let skipped = 0;
-        const files = yield* Effect.forEach(
+        const rootModels = new Map<string, string>();
+        const sessions = yield* Effect.forEach(
           entries.success,
           (entry) =>
             Effect.gen(function* () {
@@ -245,13 +262,14 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
                 Effect.map((text) => Option.getOrUndefined(decodeMetaFile(text))),
                 Effect.orElseSucceed(() => undefined),
               );
-              const record = parseVibeSessionUsage({
-                sessionDirName: entry,
-                listing: listing.value,
-                meta,
-              });
-              if (record && record.timestampMs >= retentionCutoffMs)
-                return { path: listingPath, records: [record] };
+              const input = { sessionDirName: entry, listing: listing.value, meta };
+              const id = sessionIdentifier(input);
+              const { rootSessionId } = listing.value.entry.session;
+              if (!rootSessionId || rootSessionId === id) {
+                const model = sessionModel(input);
+                if (model) rootModels.set(id, model);
+              }
+              return { path: listingPath, input, rootSessionId };
             }),
           { concurrency: 8 },
         );
@@ -259,7 +277,18 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
           dir,
           status: skipped ? "partial" : "ok",
           ...(skipped ? { message: `Could not read ${skipped} Vibe session summaries.` } : {}),
-          files: files.filter((file) => file !== undefined),
+          files: sessions.flatMap((session) => {
+            if (!session) return [];
+            // Child summaries may omit both meta.json and the inherited model.
+            const root = session.rootSessionId;
+            const record = parseVibeSessionUsage(
+              session.input,
+              root ? rootModels.get(root) : undefined,
+            );
+            return record && record.timestampMs >= retentionCutoffMs
+              ? [{ path: session.path, records: [record] }]
+              : [];
+          }),
         });
       }
 
