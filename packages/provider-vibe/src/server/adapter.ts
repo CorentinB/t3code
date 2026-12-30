@@ -1359,6 +1359,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* protocolError("The Vibe session already has an active turn");
         }
         nativeSessionId = opened.state.session.id;
+        thread = undefined;
         injectedInstructions = [];
         currentRuntimeMode = undefined;
         yield* Effect.gen(function* () {
