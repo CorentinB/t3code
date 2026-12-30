@@ -71,9 +71,11 @@ import {
   readVibeHistory,
   rewindVibeThread,
   vibeThreadSnapshot,
+  isVibeUserError,
   protocolError,
+  userError,
 } from "./sessionOperations.ts";
-import { makeVibeSessionConfig, settingsError, type VibeModelConfig } from "./sessionConfig.ts";
+import { makeVibeSessionConfig, type VibeModelConfig } from "./sessionConfig.ts";
 import {
   buildPendingCallbackState,
   callbackKey,
@@ -502,13 +504,14 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       yield* updateSession("ready", null);
 
       const rpc = (method: string, params: Record<string, unknown>, timeoutMs?: number) =>
-        channel
-          .request(method, params, timeoutMs ?? options.requestTimeoutMs ?? 30_000)
-          .pipe(
-            Effect.mapError((err) =>
-              protocolError(`Mistral Vibe RPC '${method}' failed: ${err.detail}`, err),
-            ),
-          );
+        channel.request(method, params, timeoutMs ?? options.requestTimeoutMs ?? 30_000).pipe(
+          Effect.mapError((cause) => {
+            if (cause.code === "unauthorized") return userError("signed_out", { cause });
+            if (asRecord(cause.data)?.kind === "configuration")
+              return userError("invalid_config", { cause });
+            return protocolError(`Mistral Vibe RPC '${method}' failed: ${cause.detail}`, cause);
+          }),
+        );
 
       const readProcesses = Effect.fnUntraced(function* (sessionId: string) {
         const response = yield* rpc("session/read", { sessionId, history: null, turns: null }).pipe(
@@ -1181,10 +1184,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         session = { ...session, model: activeModel.alias };
         currentReasoningEffort = activeModel.thinking;
       };
-      const selectionError = () =>
-        protocolError(
-          "Vibe kept a different model or thinking level. Check the active agent profile",
-        );
 
       const verifyRuntime = Effect.fnUntraced(function* (sessionId: string, mode: RuntimeMode) {
         runtimeChanged = false;
@@ -1216,10 +1215,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           if ((yield* channel.readSettings(cwd)) !== loadedSettings) {
             runtimeChanged = true;
             yield* trackSettings(reloadConfig(nativeSessionId));
-            if (loadedSettings === undefined)
-              return yield* settingsError(
-                "Your Vibe settings changed while they were loading. Send the message again.",
-              );
+            if (loadedSettings === undefined) return yield* userError("changed_while_loading");
           }
         }
         if (runtimeMode && runtimeMode !== currentRuntimeMode) {
@@ -1243,7 +1239,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               return;
             }
             recordModel(config);
-            if (selectionDiffers(modelAlias, effort)) return yield* selectionError();
+            if (selectionDiffers(modelAlias, effort)) return yield* userError("agent_profile");
           }
         }
       });
@@ -1344,7 +1340,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               session.model,
             );
             if (selectionDiffers(resolved.modelAlias, reasoningEffort))
-              return yield* selectionError();
+              return yield* userError("agent_profile");
           }
           if (deferred) yield* syncModelAndPolicy(args.modelSelection, undefined);
         }).pipe(Effect.onError(() => abandonSession("Could not verify Vibe runtime settings")));
@@ -1807,16 +1803,19 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             changeThread,
             Effect.mapError((cause) => {
               const error = cause.cause;
-              if (
+              const busy =
                 isVibeRpcError(error) &&
                 error.operation === "session/resume" &&
                 error.code === "conflict" &&
-                asRecord(error.data)?.harnessCode === "session_busy"
-              )
+                asRecord(error.data)?.harnessCode === "session_busy";
+              // T3 replaces the session after any other error, and its native history with it.
+              if (busy || isVibeUserError(error))
                 return new ProviderAdapter.ProviderAdapterThreadInUseError({
                   driver: VIBE_DRIVER_KIND,
                   providerThreadId: args.providerThread.id,
-                  detail: "This Vibe session is open elsewhere. Close it there and retry.",
+                  detail: busy
+                    ? "This Vibe session is open elsewhere. Close it there and retry."
+                    : error.message,
                   cause,
                 });
               return new ProviderAdapter.ProviderAdapterResumeThreadError({

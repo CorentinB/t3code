@@ -98,17 +98,7 @@ export const VibeDriver: ProviderDriver<
       binaryPath: effectiveConfig.binaryPath,
       environment: processEnvironment,
       cwd: host.paths.cwd,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to initialize Mistral Vibe stdio host.",
-            cause,
-          }),
-      ),
-    );
+    });
 
     const contextWindows = new Map<string, number>();
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);

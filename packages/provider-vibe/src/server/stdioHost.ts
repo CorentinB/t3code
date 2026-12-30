@@ -189,16 +189,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
 
     const resolved = yield* resolveSpawnCommand(launch.command, launch.args, {
       env: environment,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new VibeRpcError({
-            operation: "resolveSpawnCommand",
-            detail: `Failed to resolve vibe-app-server binary (${options.binaryPath})`,
-            cause,
-          }),
-      ),
-    );
+    });
 
     const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
       Scope.close(scope, Exit.void),

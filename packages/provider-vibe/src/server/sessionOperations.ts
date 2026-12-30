@@ -41,6 +41,41 @@ export const protocolError = (detail: string, cause?: unknown) =>
     ...(cause === undefined ? {} : { cause }),
   });
 
+const userProblems = {
+  invalid_config: "Vibe cannot load its settings. Check your Vibe config.toml files",
+  reload_failed: "Vibe could not reload its settings. If you edited a config.toml file, check it",
+  changed_while_loading: "Your Vibe settings changed while they were loading. Finish your edits",
+  unsafe_setting: "Your Vibe settings would skip approvals in this access mode. Check",
+  access_mode:
+    "Vibe did not apply this access mode. Check your Vibe agent profile or ask your organization",
+  signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
+  model: "Vibe did not accept this model. Choose another one",
+  thinking_level: "This Vibe model does not offer the selected thinking level. Choose another one",
+  agent_profile:
+    "Vibe kept a different model or thinking level. Check your active Vibe agent profile",
+};
+
+/** A Vibe problem the user can fix. T3 shows its message in the thread. */
+export class VibeUserError extends Schema.TaggedError<VibeUserError>()("VibeUserError", {
+  problem: Schema.Literals(Object.keys(userProblems) as Array<keyof typeof userProblems>),
+  setting: Schema.optional(Schema.String),
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    const setting = this.setting ? ` ${this.setting} in Vibe` : "";
+    return `${userProblems[this.problem]}${setting}, then send the message again.`;
+  }
+}
+export const isVibeUserError = Schema.is(VibeUserError);
+
+export const userError = (
+  problem: VibeUserError["problem"],
+  rest: { readonly setting?: string | undefined; readonly cause?: unknown } = {},
+) => {
+  const error = new VibeUserError({ problem, ...rest });
+  return protocolError(error.message, error);
+};
+
 export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(function* (input: {
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly providerHost: ProviderHost.ProviderHost["Service"];

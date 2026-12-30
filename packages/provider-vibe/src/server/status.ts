@@ -116,8 +116,7 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
   ).pipe(Effect.timeoutOption(startupTimeoutMs + 5_000), Effect.result);
 
   if (Result.isFailure(probeResult)) {
-    const cause = probeResult.failure.cause;
-    const missing = isCommandMissingCause(probeResult.failure) || isCommandMissingCause(cause);
+    const missing = isCommandMissingCause(probeResult.failure.cause);
     return snapshot({
       installed: !missing,
       version: null,

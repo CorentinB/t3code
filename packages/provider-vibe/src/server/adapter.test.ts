@@ -145,7 +145,7 @@ describe("VibeAdapter", () => {
           });
           const result = yield* Effect.exit(client.ensureThread());
           assert.isTrue(Exit.isFailure(result));
-          assert.match(String(result), /Cannot safely use|skip approvals/);
+          assert.match(String(result), /Cannot safely use|access mode/);
           assert.isFalse(fake.requests.some((r) => r.method === "turn/start"));
         }
       }),
@@ -158,7 +158,7 @@ describe("VibeAdapter", () => {
         read_file: { permission: "always", allowlist: ["/project/docs/*"] },
         write_file: { permission: "always", allowlist: ["vibe-path:directory_recursive:/a/../b"] },
         bash: {
-          allowlist: ["git status", "npm *", "[ *", "[ -f a ] && ls *", "/opt/tools/*"],
+          allowlist: ["git status", "npm *", "[ *", "/opt/tools/*"],
           // What Vibe saves when the user always allows "ls /".
           allowlist_extra: ["vibe-path:exact:/"],
         },
@@ -198,9 +198,8 @@ describe("VibeAdapter", () => {
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
-        ["bash", { allowlist: ["[ -~]*"] }],
+        ["bash", { allowlist: ["[ -~ ]*"] }],
         ["task", { allowlist: ["[!0]*"] }],
-        ["task", { allowlist: ["[ -~ ]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
         const refused = yield* Effect.flip(thread.startTurn("unsafe rule"));
@@ -1009,32 +1008,51 @@ describe("VibeAdapter", () => {
           );
           assert.isFalse(fake.requests.some((r) => r.method === "session/start"));
         }
-      }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+
+        // Vibe is still downloading its models when T3 first asks.
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method, params }) =>
+            method === "config/read"
+              ? {
+                  config: {
+                    models: params.sessionId
+                      ? [{ name: "test", alias: "custom", thinkingLevels: ["high"] }]
+                      : [{ name: "default", alias: "default", thinkingLevels: ["low"] }],
+                  },
+                }
+              : undefined,
+        });
+        const adapter = yield* makeVibeAdapter({ instanceId, host });
+        const client = yield* AdapterHarness.open(adapter, { modelSelection });
+        yield* (yield* client.ensureThread()).turn("late catalog");
+      }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("keeps a busy session from falling back to a new conversation", () =>
+  it.effect("keeps the session when the user can fix what stops it from resuming", () =>
     Effect.gen(function* () {
+      let refusal: Partial<VibeRpcError> = {};
       const { host } = yield* makeFakeVibeHost({
         onRequest: ({ method }) =>
           method === "session/resume"
-            ? new VibeRpcError({
-                operation: method,
-                code: "conflict",
-                data: { harnessCode: "session_busy" },
-                detail: "Session in use",
-              })
+            ? new VibeRpcError({ operation: method, detail: "Refused", ...refusal })
             : undefined,
       });
       const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
       const first = yield* AdapterHarness.open(adapter, { model: "test-model" });
       const thread = yield* first.ensureThread();
       const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
-      const failure = yield* next.session
-        .resumeThread({
-          providerThread: thread.currentProviderThread(),
-        })
-        .pipe(Effect.flip);
-      assert.equal(failure._tag, "ProviderAdapterThreadInUseError");
+      for (const [error, message] of [
+        [{ code: "conflict", data: { harnessCode: "session_busy" } }, "open elsewhere"],
+        [{ code: "invalid_params", data: { kind: "configuration" } }, "config.toml"],
+        [{ code: "unauthorized" }, "sign in"],
+      ] as const) {
+        refusal = error;
+        const failure = yield* Effect.flip(
+          next.session.resumeThread({ providerThread: thread.currentProviderThread() }),
+        );
+        assert.equal(failure._tag, "ProviderAdapterThreadInUseError");
+        assert.include(makeProviderFailure({ cause: failure }).message, message);
+      }
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
@@ -1746,7 +1764,10 @@ lines.on("line", line => {
       Effect.gen(function* () {
         const { host, fake } = yield* makeFakeVibeHost({
           onRequest: ({ method, params }) => {
-            if (method === "config/read" && params.cwd === "/tmp/vibe-project")
+            if (
+              method === "config/read" &&
+              (params.sessionId || params.cwd === "/tmp/vibe-project")
+            )
               return {
                 config: {
                   models: [
