@@ -208,6 +208,8 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       Scope.close(scope, Exit.void),
     );
     return yield* Effect.gen(function* () {
+      // Finalizers run in reverse order: this reaps what the server left behind once it has ended.
+      yield* Scope.addFinalizer(scope, stopper.stop());
       const child = yield* spawner
         .spawn(
           ChildProcess.make(resolved.command, resolved.args, {
@@ -233,7 +235,6 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
 
       yield* trackAgentProcess(agentScope, scope, Number(child.pid), "vibe", threadId);
       if (launch.unit !== undefined) {
-        yield* Scope.addFinalizer(scope, stopper.stop());
         yield* agentScope.hold(launch.unit, Number(child.pid));
       }
       let childExited = false;
@@ -389,8 +390,10 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         Effect.matchEffect({
           onFailure: (error) => {
             childExited = true;
-            const reapScope = stopper.stop(exitSignalFromCause(error) === "SIGKILL");
-            return Deferred.succeed(exitDeferred, undefined).pipe(Effect.andThen(reapScope));
+            // Report the signal before the exit closes the channel, whose teardown would hide it.
+            return stopper
+              .stop(exitSignalFromCause(error) === "SIGKILL")
+              .pipe(Effect.andThen(Deferred.succeed(exitDeferred, undefined)));
           },
           onSuccess: (code) => {
             childExited = true;
@@ -399,6 +402,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         }),
         Effect.forkIn(scope),
       );
+      // Registered after the finalizer that kills the server, so it runs before it.
       yield* Scope.addFinalizer(scope, Effect.sync(stopper.beginTeardown));
 
       yield* child.stderr.pipe(

@@ -243,7 +243,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           }
         | undefined;
       let bufferedEvents: Array<InboxMessage> | undefined;
-      let injectedInstructions: string | undefined;
+      let injectedInstructions: ReadonlyArray<string> = [];
       const entries = new Map<string, Record<string, unknown>>();
       const pendingCallbacks = new Map<RuntimeRequestId, PendingCallbackState>();
       const seenCallbacks = new Set<string>();
@@ -1002,7 +1002,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             yield* publishWork();
             return;
           }
-          if (vibeCompactionStatus(entry) === "completed") injectedInstructions = undefined;
+          if (vibeCompactionStatus(entry) === "completed") injectedInstructions = [];
           if (!active || (turnId && turnId !== active.nativeId)) return;
           entries.set(entryId, entry);
           yield* publishEntry(active, entry);
@@ -1014,7 +1014,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           const existing = entries.get(parsed.value.entryId);
           if (!existing) return;
           const updated = applyVibeJsonPatch(existing, parsed.value.patch);
-          if (vibeCompactionStatus(updated) === "completed") injectedInstructions = undefined;
+          if (vibeCompactionStatus(updated) === "completed") injectedInstructions = [];
           entries.set(parsed.value.entryId, updated);
           const appendedShellDelta = parsed.value.patch
             .filter(
@@ -1359,7 +1359,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* protocolError("The Vibe session already has an active turn");
         }
         nativeSessionId = opened.state.session.id;
-        injectedInstructions = undefined;
+        injectedInstructions = [];
         currentRuntimeMode = undefined;
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
@@ -1609,21 +1609,28 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
         yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
+        // Vibe can load MCP tools before a turn without offering them to the model. This makes it
+        // hand them over. A slow server only delays the message, then its tools come with a later one.
+        yield* channel
+          .request("session/ready/wait", { sessionId: nativeSessionId!, integrations: true }, 5_000)
+          .pipe(Effect.ignore);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
-        const toolInstructions = t3OrchestrationSystemPrompt(
-          hasT3Mcp,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.capabilities?.has("preview") === true,
-        );
-        const runtimePrefix =
+        // Compared one by one, so a model change does not repeat the long tool guidance.
+        const instructions = [
           buildRuntimeInstructions({
             agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: "Mistral Vibe",
             model: session.model ?? undefined,
             reasoningEffort: currentReasoningEffort,
             runtimePolicy: turnInput.runtimePolicy,
-          }) + (toolInstructions ? `\n${toolInstructions.trim()}\n` : "");
+          }),
+          t3OrchestrationSystemPrompt(
+            hasT3Mcp,
+            mcpSession?.capabilities?.has("device") === true,
+            mcpSession?.capabilities?.has("preview") === true,
+          ) ?? "",
+        ];
 
         const { message, inlineContextLength = 0 } = turnInput;
         const handoff = message.text.slice(0, inlineContextLength);
@@ -1632,8 +1639,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           providerHost,
           fileSystem,
         });
-        const instructions = runtimePrefix === injectedInstructions ? "" : runtimePrefix;
-        const context = [instructions, handoff].filter(Boolean).join("\n\n");
+        const changed = instructions.filter((text, index) => text !== injectedInstructions[index]);
+        const context = [...changed, handoff].filter(Boolean).join("\n\n");
         const offer = Effect.gen(function* () {
           if (turnInput.onPromptOffer) yield* turnInput.onPromptOffer;
           setOffered(true);
@@ -1651,7 +1658,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               }),
             ),
           );
-          injectedInstructions = runtimePrefix;
+          injectedInstructions = instructions;
         }
         if (!handoff) yield* offer;
 
@@ -2217,7 +2224,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             if (liveChildren.size || pendingCallbacks.size || thread.pendingBackgroundTasks?.length)
               return yield* protocolError("Stop background work before rewinding Vibe");
             const history = yield* rewindVibeThread(rpc, nativeSessionId, args);
-            injectedInstructions = undefined;
+            injectedInstructions = [];
             children.clear();
             entries.clear();
             seenCallbacks.clear();

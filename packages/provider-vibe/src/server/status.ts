@@ -9,6 +9,7 @@ import {
   isCommandMissingCause,
   providerModelsFromSettings,
   type ProviderProbeResult,
+  providerProbeEnvironment,
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import type { VibeSettings } from "../settings.ts";
@@ -104,7 +105,10 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
   const startupTimeoutMs = options?.startupTimeoutMs ?? 20_000;
   const probeResult = yield* Effect.scoped(
     Effect.gen(function* () {
-      const channel = yield* host.openChannel({ startupTimeoutMs });
+      const channel = yield* host.openChannel({
+        environment: providerProbeEnvironment(host.environment),
+        startupTimeoutMs,
+      });
       const version = channel.initializeResult.serverInfo?.version?.trim() || null;
       const catalog = yield* readVibeModelCatalogFromChannel(channel);
       const { approvalPolicies } = yield* channel

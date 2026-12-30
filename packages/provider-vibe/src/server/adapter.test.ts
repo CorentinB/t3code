@@ -13,6 +13,7 @@ import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { threadErrorSummary } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -457,13 +458,14 @@ describe("VibeAdapter", () => {
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it.effect(
-    "keeps MCP credentials separate across sessions and passes through configured servers",
+    "keeps credentials separate across sessions and out of configured command servers",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const sessions = yield* McpProviderSessions.McpProviderSessions;
           const instanceId = ProviderInstanceId.make("vibe-native");
           const endpoints = new Set<string>();
+          let relayed: NodeJS.ProcessEnv | undefined;
           for (const [thread, session] of [
             ["a", "first"],
             ["b", "second"],
@@ -479,6 +481,10 @@ describe("VibeAdapter", () => {
               endpoint: "http://127.0.0.1:43123/mcp?keep=1",
               authorizationHeader,
               browserToolsAvailable: true,
+              relayCommands: (config, { environment }) => {
+                relayed = environment;
+                return Effect.succeed(config);
+              },
               tools: {
                 servers: [
                   {
@@ -493,7 +499,7 @@ describe("VibeAdapter", () => {
             const { host, fake } = yield* makeFakeVibeHost();
             const adapter = yield* makeVibeAdapter({
               instanceId,
-              host,
+              host: { ...host, environment: { PATH: "/bin", MISTRAL_API_KEY: "secret" } },
             });
             const h = yield* AdapterHarness.open(adapter, { threadId, model: "test-model" });
             yield* h.ensureThread({ threadId });
@@ -509,6 +515,7 @@ describe("VibeAdapter", () => {
               name: "docs",
               command: "docs",
             });
+            assert.deepEqual(relayed, { PATH: "/bin" });
             const server = config.mcpServers[0];
             const url = new URL(server.url);
             assert.equal(url.pathname, "/mcp");
@@ -1049,7 +1056,7 @@ describe("VibeAdapter", () => {
         let downloaded = false;
         const { host } = yield* makeFakeVibeHost({
           onRequest: ({ method, params }) => {
-            if (method === "session/ready/wait") downloaded = params.modelCatalog === true;
+            if (method === "session/ready/wait" && params.modelCatalog) downloaded = true;
             if (method === "config/read")
               return {
                 config: {
@@ -1152,6 +1159,7 @@ describe("VibeAdapter", () => {
           const fs = yield* FileSystem.FileSystem;
           const cwd = yield* fs.makeTempDirectoryScoped();
           const binaryPath = `${cwd}/vibe-app-server`;
+          const sigkills: Array<boolean | undefined> = [];
           yield* fs.writeFileString(
             binaryPath,
             `#!/usr/bin/env node
@@ -1164,6 +1172,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     console.error("private");
     process.exit(1);
   }
+  if (message?.method === "oom") process.kill(process.pid, "SIGKILL");
   if (message?.id === undefined) return;
   const response = first ? {error:{code:-32603,message:"Startup failed"}} : {result:{pid:process.pid}};
   console.log(JSON.stringify({id:message.id,jsonrpc:"2.0",...response}));
@@ -1175,7 +1184,13 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
             binaryPath,
             cwd,
             environment: { PATH: (yield* HostProcess.Environment).PATH },
-          });
+          }).pipe(
+            Effect.provideService(AgentScope, {
+              ...AgentScope.defaultValue(),
+              wrap: ({ command, args }) => Effect.succeed({ command, args, unit: "vibe.scope" }),
+              stop: (_unit, options) => Effect.sync(() => void sigkills.push(options?.sigkill)),
+            }),
+          );
           assert.equal((yield* Effect.flip(host.openChannel())).detail, "Startup failed");
           const first = yield* host.openChannel();
           const other = yield* host.openChannel();
@@ -1187,6 +1202,9 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
           assert.deepEqual(yield* other.request("config/read", {}), neighbor);
           const replacement = yield* host.openChannel();
           assert.notDeepEqual(yield* replacement.request("config/read", {}), neighbor);
+          assert.notInclude(sigkills, true);
+          yield* replacement.request("oom", {}).pipe(Effect.asVoid, Effect.flip);
+          assert.equal(sigkills.at(-1), true);
         }),
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -1865,7 +1883,10 @@ lines.on("line", line => {
           reasoningEffort: "high",
         });
         yield* thread.turn("new model", { modelSelection: { instanceId, model: "old-name" } });
-        assert.isFalse(fake.requests.some((r) => r.method === "session/ready/wait"));
+        assert.isFalse(fake.requests.some((r) => r.params.modelCatalog));
+        const integrations = fake.requests.findIndex((r) => r.params.integrations);
+        const firstTurn = fake.requests.findIndex((r) => r.method === "turn/start");
+        assert.isTrue(integrations >= 0 && integrations < firstTurn);
         assert.lengthOf(injections(), 2);
         assert.include(JSON.stringify(injections()[1]?.params.input), "other-model");
         const selectEffort = (value: string) =>

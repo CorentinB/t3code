@@ -163,6 +163,11 @@ export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(fu
   return blocks;
 });
 
+// What Vibe's MCP client passes on to a command server; it keeps the rest to itself.
+// https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/client/stdio.py
+const VIBE_MCP_SERVER_VARIABLES =
+  /^(?:HOME|LOGNAME|PATH|SHELL|TERM|USER|APPDATA|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|PATHEXT|PROCESSOR_ARCHITECTURE|SYSTEMDRIVE|SYSTEMROOT|TEMP|USERNAME|USERPROFILE)$/i;
+
 export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(function* (input: {
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
@@ -172,7 +177,9 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   const mcpSession = yield* withCommandsOnFirstUse(input.mcpSession, {
     agent: "vibe",
     cwd: input.cwd,
-    environment: input.environment,
+    environment: Object.fromEntries(
+      Object.entries(input.environment).filter(([name]) => VIBE_MCP_SERVER_VARIABLES.test(name)),
+    ),
   });
   // Give each credential its own endpoint, even for clients that pool by URL.
   const endpoint = mcpSession ? new URL(mcpSession.endpoint) : undefined;
