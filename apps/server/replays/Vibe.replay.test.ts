@@ -2,13 +2,16 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { makeFakeVibeHost, makeVibeAdapter, VibeRpcError } from "@t3tools/provider-vibe/testing";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
@@ -28,7 +31,13 @@ const notification = Schema.decodeUnknownSync(
   }),
 );
 
-const replay = (input: ReplayFixtureCase, options?: Parameters<typeof makeFakeVibeHost>[0]) =>
+type StoredEventListener = (event: ProviderAdapterEvent) => Effect.Effect<unknown>;
+
+const replay = (
+  input: ReplayFixtureCase,
+  options?: Parameters<typeof makeFakeVibeHost>[0],
+  onStored?: StoredEventListener,
+) =>
   runReplayFixture({
     ...input,
     harness: {
@@ -66,7 +75,31 @@ const replay = (input: ReplayFixtureCase, options?: Parameters<typeof makeFakeVi
               },
               ...options,
             });
-            return [yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host })];
+            const adapter = yield* makeVibeAdapter({
+              instanceId: ProviderInstanceId.make("vibe"),
+              host,
+            });
+            if (!onStored) return [adapter];
+            return [
+              {
+                ...adapter,
+                openSession: (input) =>
+                  adapter.openSession(input).pipe(
+                    Effect.map((session) => ({
+                      ...session,
+                      // The pump asks for more only once it has stored the event before.
+                      events: session.events.pipe(
+                        Stream.flatMap((event) =>
+                          Stream.concat(
+                            Stream.succeed(event),
+                            Stream.fromEffectDrain(onStored(event)),
+                          ),
+                        ),
+                      ),
+                    })),
+                  ),
+              } satisfies typeof adapter,
+            ];
           }),
         ).pipe(
           Layer.provide(
@@ -83,6 +116,7 @@ function runWithFakeSession(
   options: Parameters<typeof makeFakeVibeHost>[0],
   check: (projection: ReturnType<typeof projectionFor>) => void,
   databaseLayer?: ReplayFixtureCase["databaseLayer"],
+  onStored?: StoredEventListener,
 ) {
   const fixture = findReplayFixture("simple")!;
   const driver = fixture.providers.find((p) => p.driver === "vibe")!;
@@ -98,6 +132,7 @@ function runWithFakeSession(
       },
     },
     options,
+    onStored,
   );
 }
 
@@ -121,13 +156,11 @@ describe("Vibe replay fixtures", () => {
       },
       {
         autoReply: true,
+        // The user removes the rule once T3 has reported it.
+        settings: () => (refused ? "fixed" : "conflicting"),
         onRequest: ({ method, fake }) => {
           if (method === "session/resume") blocked = true;
-          if (method === "config/reload") {
-            // The user removes the rule once T3 has reported it.
-            if (refused) blocked = false;
-            return {};
-          }
+          if (method === "config/reload") blocked = false;
           if (method === "config/effective/read" && blocked) {
             refused = true;
             return { config: { tools: { bash: { permission: "always" } } } };
@@ -250,8 +283,10 @@ describe("Vibe replay fixtures", () => {
     ),
   );
 
-  it.effect("does not bring back a command that ends before Vibe refuses the next prompt", () =>
-    runWithFakeSession(
+  it.effect("does not bring back a command that ends before Vibe refuses the next prompt", () => {
+    const stored = Deferred.makeUnsafe<void>();
+    let ended = false;
+    return runWithFakeSession(
       {
         runtimeMode: "approval-required",
         steps: [
@@ -276,13 +311,13 @@ describe("Vibe replay fixtures", () => {
             fake.emitNotification("runtime/updated", { sessionId: fake.sessionId() });
           }
           // T3 rechecks the runtime after loading the second run, before it subscribes to events.
-          if (method === "runtime/read" && prompts === 1) report([]);
+          if (method === "runtime/read" && prompts === 1 && !ended) {
+            ended = true;
+            report([]);
+          }
         },
-        // Let the pump store the shorter list before the turn goes on.
         beforeResponse: (method) =>
-          method === "runtime/read"
-            ? Effect.yieldNow.pipe(Effect.repeat({ times: 100 }), Effect.asVoid)
-            : Effect.void,
+          method === "runtime/read" && ended ? Deferred.await(stored) : Effect.void,
       },
       ({ runs, providerThreads }) => {
         assert.deepEqual(
@@ -291,8 +326,15 @@ describe("Vibe replay fixtures", () => {
         );
         assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);
       },
-    ),
-  );
+      undefined,
+      (event) =>
+        ended &&
+        event.type === "provider_thread.updated" &&
+        event.providerThread.pendingBackgroundTasks?.length === 0
+          ? Deferred.succeed(stored, undefined)
+          : Effect.void,
+    );
+  });
 
   it.effect("keeps a command and a subagent visible and stoppable after the reply", () => {
     const fixture = findReplayFixture("simple")!;

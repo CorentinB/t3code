@@ -9,7 +9,9 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -17,6 +19,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type { VibeInitializeResult } from "./protocol.ts";
+import { readVibeSettings } from "./settingsFiles.ts";
 import {
   asRecord,
   asString,
@@ -75,6 +78,7 @@ export interface VibeNotification {
 export interface VibeChannel {
   readonly close: Effect.Effect<void>;
   readonly initializeResult: VibeInitializeResult;
+  readonly readSettings: (cwd: string) => Effect.Effect<string>;
   readonly request: (
     method: string,
     params: Record<string, unknown>,
@@ -166,6 +170,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const agentScope = yield* AgentScope;
+  const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const openChannel = Effect.fn("VibeHost.openChannel")(function* (
     openOptions?: VibeChannelOptions,
   ) {
@@ -476,6 +481,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       const decoded = decodeInitializeResult(rawInit);
       return {
         initializeResult: Option.isSome(decoded) ? decoded.value : {},
+        readSettings: (cwd) => readVibeSettings(environment, cwd).pipe(Effect.provide(files)),
         close,
         request,
         respond: (id, payload) => send({ jsonrpc: "2.0", id, ...payload }),

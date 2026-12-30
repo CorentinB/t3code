@@ -419,6 +419,10 @@ function grantLabel(detail: Record<string, unknown>, choice: string): string | u
         if (!subject) return undefined;
         labels.push(`${rule.kind.replaceAll("_", " ")} “${subject}”`);
         break;
+      case "permission":
+        if (!subject) return undefined;
+        labels.push(subject);
+        break;
       default:
         return undefined;
     }

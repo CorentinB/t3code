@@ -66,17 +66,20 @@ const allowedByDefault = new Set([
  * Vibe matches relative file globs against absolute paths, so "*.md" covers the whole disk.
  */
 function isBounded(rule: string, matchesFiles: boolean) {
-  // Outside file tools, "[" can be the shell's own command.
-  if (!/^(?:vibe-path|[A-Za-z]:|[/\\])/.test(rule))
-    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^[*?]/).test(rule);
-  const path = rule.replace(/^vibe-path(?:-read)?:[a-z_]+:/, "").replace(/^[A-Za-z]:/, "");
+  // Vibe saves these when the user always allows a path, and compares them literally.
+  const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
+  if (scope === "exact") return true;
+  // Outside file tools, "[ … ]" and "[[ … ]]" are shell tests, not character classes.
+  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule))
+    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^(?:[*?]|\[(?!\[? .* \]).+\])/).test(rule);
+  const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.
   for (const segment of path.split(/[/\\]+/)) {
     if (segment === "..") segments.pop();
     else if (segment && segment !== ".") segments.push(segment);
   }
-  return segments[0] !== undefined && !/[*?[]/.test(segments[0]);
+  return segments[0] !== undefined && (grant !== undefined || !/[*?[]/.test(segments[0]));
 }
 
 export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: ProviderInstanceId) {
@@ -87,7 +90,12 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     | { sessionId: string; values: Readonly<Record<string, readonly string[]>> }
     | undefined;
   const reloadConfig = Effect.fnUntraced(function* (sessionId: string) {
-    yield* rpc("config/reload", { sessionId });
+    // Vibe can spend 30 seconds on its remote connectors before it answers.
+    yield* rpc("config/reload", { sessionId }, 60_000).pipe(
+      Effect.mapError((cause) =>
+        protocolError(`Cannot reload the Vibe settings. Check config.toml. ${cause.detail}`, cause),
+      ),
+    );
     catalog = undefined;
     aliases = undefined;
   });

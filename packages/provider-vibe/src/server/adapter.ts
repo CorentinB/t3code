@@ -201,7 +201,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       let active: ActiveTurn | undefined;
       let stopping = false;
       let nextBackgroundOrdinal = 1;
-      let currentRuntimeMode: RuntimeMode | "refused" | undefined;
+      let currentRuntimeMode: RuntimeMode | undefined;
+      let loadedSettings: string | undefined;
       let runtimeChanged = false;
       const children = new Map<
         string,
@@ -1187,7 +1188,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
 
       const verifyRuntime = Effect.fnUntraced(function* (sessionId: string, mode: RuntimeMode) {
         runtimeChanged = false;
-        currentRuntimeMode = "refused";
+        currentRuntimeMode = undefined;
         const runtime = yield* readRuntime(sessionId, mode);
         // Session model pins can be null until the first turn. The runtime has the active choice.
         recordModel(runtime.config);
@@ -1198,21 +1199,25 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
         runtimeMode: RuntimeMode | undefined,
-        startsTurn = false,
       ) {
         if (!nativeSessionId) return;
-        // Vibe rereads tool rules from config.toml on every call, but reports the ones it
-        // loaded with the session until config/reload.
-        const recheck = startsTurn && runtimeMode !== "full-access";
-        if (recheck || (runtimeMode !== currentRuntimeMode && currentRuntimeMode === "refused"))
-          yield* reloadConfig(nativeSessionId);
+        // Vibe applies edited tool rules at once, but reports the ones it loaded until
+        // config/reload, which also refetches remote catalogs. Reload only after an edit.
+        if (runtimeMode && runtimeMode !== "full-access") {
+          const settings = yield* channel.readSettings(cwd);
+          if (settings !== loadedSettings) {
+            yield* reloadConfig(nativeSessionId);
+            loadedSettings = settings;
+            runtimeChanged = true;
+          }
+        }
         if (runtimeMode && runtimeMode !== currentRuntimeMode) {
           yield* rpc("session/approvalPolicy/update", {
             sessionId: nativeSessionId,
             approvalPolicy: vibeApprovalPolicyForRuntimeMode(runtimeMode),
           });
         }
-        if (runtimeMode && (recheck || runtimeMode !== currentRuntimeMode || runtimeChanged))
+        if (runtimeMode && (runtimeMode !== currentRuntimeMode || runtimeChanged))
           yield* verifyRuntime(nativeSessionId, runtimeMode);
         if (selection) {
           const { modelAlias, reasoningEffort: effort } = yield* resolveModel(
@@ -1289,6 +1294,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           requestedId ? undefined : args.modelSelection,
         );
 
+        // Read first: an edit made while Vibe opens the session counts as new.
+        const settings = yield* channel.readSettings(cwd);
         const opened = requestedId
           ? yield* rpc("session/resume", {
               sessionId: requestedId,
@@ -1315,6 +1322,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         nativeSessionId = opened.state.session.id;
         injectedInstructions = undefined;
         currentRuntimeMode = undefined;
+        loadedSettings = settings;
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;
@@ -1546,11 +1554,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           setOffered(true);
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
-        yield* syncModelAndPolicy(
-          turnInput.modelSelection,
-          turnInput.runtimePolicy.runtimeMode,
-          true,
-        );
+        yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
         const hasBrowserTools = mcpSession?.capabilities?.has("preview") === true;

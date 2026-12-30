@@ -7,7 +7,6 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
   tokenCount,
@@ -16,8 +15,8 @@ import {
   type ProviderUsageScan,
   type UsageRecord,
 } from "@t3tools/provider-core/server/usage";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { VibeSettings } from "../settings.ts";
+import { resolveVibeHome } from "./settingsFiles.ts";
 
 const VibeTokenUsage = Schema.Struct({
   inputTokens: Schema.optional(Schema.Unknown),
@@ -173,7 +172,6 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
     }) {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* HostProcess.HomeDirectory;
 
       if (instances.length === 0) {
         return [] satisfies ReadonlyArray<ProviderUsageScan>;
@@ -186,12 +184,11 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
           settings.providerInstances[instance.instanceId]?.environment,
           {},
         );
-        const vibeHomeRaw = overrides.VIBE_HOME?.trim();
-        const userHome = instance.environment.HOME ?? instance.environment.USERPROFILE ?? home;
-        const vibeHome = vibeHomeRaw
-          ? expandHomePath(vibeHomeRaw, userHome)
-          : path.join(userHome, ".vibe");
-        unifiedDirs.add(path.resolve(vibeHome, "logs", "session", "unified"));
+        const vibeHome = yield* resolveVibeHome({
+          ...instance.environment,
+          VIBE_HOME: overrides.VIBE_HOME,
+        });
+        unifiedDirs.add(path.join(vibeHome, "logs", "session", "unified"));
       }
 
       const startedAt = yield* Clock.currentTimeMillis;

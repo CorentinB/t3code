@@ -69,6 +69,8 @@ export interface FakeVibeHostOptions {
     readonly params: Record<string, unknown>;
     readonly fake: FakeVibeChannelControls;
   }) => unknown | undefined;
+  /** The contents of the settings files. An edit makes T3 reload them. */
+  readonly settings?: () => string;
   /** Holds a response back, such as until earlier notifications are handled. */
   readonly beforeResponse?: (method: string) => Effect.Effect<void>;
 }
@@ -185,6 +187,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
           let activeModel = { alias: "test-model", thinking: "high" };
           const channel: VibeChannel = {
             close: Effect.void,
+            readSettings: () => Effect.sync(() => options.settings?.() ?? ""),
             initializeResult: {
               serverInfo: { name: "vibe-app-server", version: "3.2.2" },
             },

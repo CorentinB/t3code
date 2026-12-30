@@ -20,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import { makeVibeHost, type VibeHost, VibeRpcError } from "./stdioHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
 import { buildVibeContentBlocks } from "./sessionOperations.ts";
+import { readVibeSettings } from "./settingsFiles.ts";
 import { makeVibeAdapter } from "./adapter.ts";
 import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
@@ -47,7 +48,44 @@ describe("VibeAdapter", () => {
       }).map((o) => o.decision),
       ["accept", "acceptForSession", "decline"],
     );
+    const site = [{ kind: "permission", subject: "fetching from https://example.com" }];
+    assert.deepEqual(
+      vibeApprovalOptions({
+        choices: ["approve_for_session", "approve_permanently"],
+        grantScopes: { approve_for_session: site, approve_permanently: site },
+      }).map((o) => o.label),
+      [
+        "Allow fetching from https://example.com for this session",
+        "Always allow fetching from https://example.com",
+        "Deny",
+      ],
+    );
   });
+  it.effect("notices an edit in every file Vibe takes tool rules from", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const cwd = `${root}/repo/app`;
+      const read = readVibeSettings({ HOME: root, VIBE_HOME: "~/vibe" }, cwd);
+      let previous = yield* read;
+      for (const file of [
+        "vibe/config.toml",
+        "vibe/config.d/tools.toml",
+        "vibe/trusted_folders.toml",
+        "repo/.vibe/config.toml",
+        "repo/app/.vibe/config.toml",
+      ]) {
+        yield* fs.makeDirectory(`${root}/${file.slice(0, file.lastIndexOf("/"))}`, {
+          recursive: true,
+        });
+        yield* fs.writeFileString(`${root}/${file}`, "a = 1");
+        const next = yield* read;
+        assert.notEqual(next, previous, file);
+        assert.equal(yield* read, next);
+        previous = next;
+      }
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
   it.effect("refuses a session which silently bypasses supervised permissions", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -116,13 +154,18 @@ describe("VibeAdapter", () => {
       const safe = {
         todo: { permission: "always" },
         read_file: { permission: "always", allowlist: ["/project/docs/*"] },
-        write_file: { permission: "always", allowlist: ["vibe-path:directory:/project/../shared"] },
-        bash: { allowlist: ["git status", "npm *", "[", "/opt/tools/*"] },
+        write_file: { permission: "always", allowlist: ["vibe-path:directory_recursive:/a/../b"] },
+        bash: {
+          allowlist: ["git status", "npm *", "[ *", "[ -f a ] && ls *", "/opt/tools/*"],
+          // What Vibe saves when the user always allows "ls /".
+          allowlist_extra: ["vibe-path:exact:/"],
+        },
       };
       let file: Record<string, unknown> = safe;
       // Vibe reports the rules it loaded, even after an edit it already applies.
       let loaded = file;
       const { host, fake } = yield* makeFakeVibeHost({
+        settings: () => JSON.stringify(file),
         onRequest: ({ method }) => {
           if (method === "config/reload") loaded = file;
           if (method === "config/effective/read") return { config: { tools: loaded } };
@@ -134,8 +177,11 @@ describe("VibeAdapter", () => {
         runtimeMode: "auto-accept-edits",
       });
       const thread = yield* client.ensureThread();
-      const prompts = () => fake.requests.filter((r) => r.method === "turn/start").length;
+      const sent = (method: string) => fake.requests.filter((r) => r.method === method).length;
       yield* thread.turn("safe rules");
+      yield* thread.turn("same rules");
+      // A reload can wait on Vibe's remote services, so an unchanged file must not cause one.
+      assert.equal(sent("config/reload"), 0);
       for (const [tool, rule] of [
         ["bash", { permission: "always" }],
         ["read_file", { allowlist: ["*"] }],
@@ -146,15 +192,17 @@ describe("VibeAdapter", () => {
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
+        ["bash", { allowlist: ["[ -~]*"] }],
+        ["task", { allowlist: ["[!0]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
         const refused = yield* Effect.flip(thread.startTurn("unsafe rule"));
         assert.include(String(refused.cause), `tools.${tool}.`);
       }
-      assert.equal(prompts(), 1);
+      assert.equal(sent("turn/start"), 2);
       file = safe;
       yield* thread.turn("safe again");
-      assert.equal(prompts(), 2);
+      assert.equal(sent("turn/start"), 3);
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it.effect("reports a hook refusal or a generation limit even when Vibe says completed", () =>
@@ -736,7 +784,6 @@ describe("VibeAdapter", () => {
           if (method === "config/effective/read")
             return { config: { tools: { bash: { permission: "always" } } } };
           if (method === "turn/interrupt") return { accepted: true };
-          if (method === "config/reload") return {};
         },
       });
       const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
