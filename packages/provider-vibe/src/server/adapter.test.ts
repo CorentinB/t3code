@@ -853,17 +853,21 @@ describe("VibeAdapter", () => {
           { code: "internal_error", reason: unconfirmed },
           { code: undefined, cause: crash, reason: crash.detail },
           { failing: "session/context/inject", code: "timeout", reason: "Vibe stopped answering" },
+          { failing: "config/reload", code: "timeout", reason: "Vibe stopped answering" },
         ]) {
+          let settings = "";
           const { host, fake } = yield* makeFakeVibeHost({
+            settings: () => settings,
             onRequest: ({ method, fake }) => {
               if (code === "timeout" && method === "session/stop")
                 return new VibeRpcError({ operation: method, detail: "Timed out", code });
               if (method !== failing) return;
               const sessionId = fake.sessionId();
-              fake.emitNotification("turn/started", {
-                sessionId,
-                turn: { sessionId, id: "lost", status: "in_progress" },
-              });
+              if (method === "turn/start")
+                fake.emitNotification("turn/started", {
+                  sessionId,
+                  turn: { sessionId, id: "lost", status: "in_progress" },
+                });
               return new VibeRpcError({
                 operation: method,
                 detail: "Failed after start",
@@ -876,8 +880,12 @@ describe("VibeAdapter", () => {
             instanceId: ProviderInstanceId.make("vibe"),
             host,
           });
-          const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+          const client = yield* AdapterHarness.open(adapter, {
+            model: "test-model",
+            runtimeMode: "approval-required",
+          });
           const thread = yield* client.ensureThread();
+          settings = "edited";
           assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("work"))));
           assert.deepEqual(fake.requests.at(-1), {
             method: "session/stop",
@@ -1064,7 +1072,7 @@ describe("VibeAdapter", () => {
       }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("keeps the session when the user can fix what stops it from resuming", () =>
+  it.effect("keeps the native session when a retry can still resume it", () =>
     Effect.gen(function* () {
       let refusal: Partial<VibeRpcError> = {};
       const { host } = yield* makeFakeVibeHost({
@@ -1085,6 +1093,8 @@ describe("VibeAdapter", () => {
         [{ code: "invalid_params", detail: "Approval policy 'ask' is unavailable" }, "access mode"],
         [{ code: "conflict", data: { harnessCode: "store_requires_newer_writer" } }, "Update Vibe"],
         [{ code: "unauthorized" }, "sign in"],
+        // Closes the session, so it comes last.
+        [{ code: "timeout" }, "stopped answering"],
       ] as const) {
         refusal = error;
         const failure = yield* Effect.flip(

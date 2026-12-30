@@ -188,7 +188,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
           let activeModel = { alias: "test-model", thinking: "high" };
           const channel: VibeChannel = {
             // The real close waits for the process, so the adapter sees the event first.
-            close: dispatchClose("T3 Code closed the session").pipe(
+            close: dispatchClose("T3 Code closed the Mistral Vibe session. Try again.").pipe(
               Effect.andThen(Effect.yieldNow),
             ),
             readSettings: () => Effect.sync(() => options.settings?.() ?? ""),

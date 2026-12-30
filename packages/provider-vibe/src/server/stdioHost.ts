@@ -61,6 +61,7 @@ export class VibeSessionClosedError extends Schema.TaggedError<VibeSessionClosed
 }
 
 export const isVibeRpcError = Schema.is(VibeRpcError);
+export const isVibeTimeout = (error: unknown) => isVibeRpcError(error) && error.code === "timeout";
 const decodeInitializeResult = Schema.decodeUnknownOption(VibeInitializeResultSchema);
 const jsonLine = Schema.fromJsonString(Schema.Unknown);
 const decodeJsonLine = Schema.decodeUnknownOption(jsonLine);
@@ -274,7 +275,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         Effect.sync(() =>
           fail(
             new VibeSessionClosedError({
-              detail: "T3 Code closed the Mistral Vibe session. Send the message again.",
+              detail: "T3 Code closed the Mistral Vibe session. Try again.",
             }),
           ),
         ),

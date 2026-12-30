@@ -41,6 +41,7 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 
 import {
   isVibeRpcError,
+  isVibeTimeout,
   type VibeChannel,
   type VibeHost,
   type VibeNotification,
@@ -1137,12 +1138,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       });
 
       const stopSession = Effect.gen(function* () {
-        if (!nativeSessionId || broken) return;
-        const sessionId = nativeSessionId;
-        const stopped = yield* channel
-          .request("session/stop", { sessionId }, 5_000)
-          .pipe(Effect.option);
-        if (Option.isSome(stopped) && asRecord(stopped.value)?.closed === true) return;
+        if (broken) return;
+        if (nativeSessionId) {
+          const stopped = yield* channel
+            .request("session/stop", { sessionId: nativeSessionId }, 5_000)
+            .pipe(Effect.option);
+          if (Option.isSome(stopped) && asRecord(stopped.value)?.closed === true) return;
+        }
         yield* channel.close;
       });
 
@@ -1482,16 +1484,11 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       });
 
       // Left open, a Vibe that stopped answering would fail every later message too.
-      // Only the wait for the model catalog can be this slow in normal use.
       const abandonUnresponsive = <A, E extends { readonly cause?: unknown }, R>(
         request: Effect.Effect<A, E, R>,
       ) =>
         Effect.tapError(request, ({ cause }) =>
-          isVibeRpcError(cause) &&
-          cause.code === "timeout" &&
-          cause.operation !== "session/ready/wait"
-            ? abandonSession("Vibe stopped answering")
-            : Effect.void,
+          isVibeTimeout(cause) ? abandonSession("Vibe stopped answering") : Effect.void,
         );
 
       const ensureOpen = (...args: Parameters<typeof loadThread>) =>
@@ -1844,14 +1841,19 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
                 error.operation === "session/resume" &&
                 error.code === "conflict" &&
                 asRecord(error.data)?.harnessCode === "session_busy";
+              const detail = busy
+                ? "This Vibe session is open elsewhere. Close it there and retry."
+                : isVibeTimeout(error)
+                  ? "Vibe stopped answering. Send the message again."
+                  : isVibeUserError(error)
+                    ? error.message
+                    : undefined;
               // T3 replaces the session after any other error, and its native history with it.
-              if (busy || isVibeUserError(error))
+              if (detail)
                 return new ProviderAdapter.ProviderAdapterThreadInUseError({
                   driver: VIBE_DRIVER_KIND,
                   providerThreadId: args.providerThread.id,
-                  detail: busy
-                    ? "This Vibe session is open elsewhere. Close it there and retry."
-                    : error.message,
+                  detail,
                   cause,
                 });
               return new ProviderAdapter.ProviderAdapterResumeThreadError({
@@ -2058,11 +2060,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               const errors = results.flatMap((r) => (r._tag === "Failure" ? [r.failure] : []));
               const timeout = errors.find((e) => e._tag === "ProviderAdapterInterruptTimeoutError");
               if (timeout) return yield* timeout;
-              if (
-                errors.some(
-                  (error) => isVibeRpcError(error.cause) && error.cause.code === "timeout",
-                )
-              )
+              if (errors.some((error) => isVibeTimeout(error.cause)))
                 return yield* interruptTimeout(args, interruptTimeoutMs);
               for (const error of errors) {
                 // The subagent RPCs are experimental. A terminal notification can still confirm Stop.

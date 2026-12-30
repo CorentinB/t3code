@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
 import { decodeReply, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
+import { isVibeTimeout } from "./stdioHost.ts";
 
 const activeModelConfig = Schema.Struct({
   activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
@@ -100,7 +101,9 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     // Vibe can spend 30 seconds on its remote connectors before it answers.
     yield* rpc("config/reload", { sessionId }, 60_000).pipe(
       Effect.mapError((cause) =>
-        knownProviderFailureMessage(cause) ? cause : userError("reload_failed", { cause }),
+        knownProviderFailureMessage(cause) || isVibeTimeout(cause.cause)
+          ? cause
+          : userError("reload_failed", { cause }),
       ),
     );
     catalog = undefined;
