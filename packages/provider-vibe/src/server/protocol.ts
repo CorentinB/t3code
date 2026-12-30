@@ -557,12 +557,8 @@ export function toVibeUserInputCallbackOutput(
 }
 
 export function isVibeUsageLimitError(error: VibePublicError | undefined | null): boolean {
-  if (!error) return false;
-  if (error.code === "rate_limit" || error.code === "usage_limit") return true;
-  if (error.code && error.code !== "backend_error" && error.code !== "internal_error") return false;
-  const status = asRecord(error.details)?.httpStatus;
-  if (typeof status === "number") return status === 402 || status === 429;
-  return /(?:^|\bHTTP\s+)(?:402|429)\b|\b(?:rate[ _-]?limit(?:ed)?|usage[ _-]?limit|payment required|too many requests)\b/iu.test(
-    error.message,
-  );
+  // Vibe can send its model runtime's own code, such as "model_billing_denied".
+  const status = asRecord(error?.details)?.httpStatus;
+  if (status === 402 || status === 429) return true;
+  return error?.code === "rate_limit" || error?.code === "usage_limit";
 }

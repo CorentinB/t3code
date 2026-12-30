@@ -11,9 +11,8 @@ export const VibeSettings = makeProviderSettingsSchema(
     ),
     binaryPath: makeBinaryPathSetting("vibe-app-server").pipe(
       Schema.annotateKey({
-        title: "Binary path",
-        description:
-          "Path to the Mistral Vibe app-server binary (`vibe-app-server`) on this environment.",
+        title: "Command",
+        description: "Program to run, as a name or a full path.",
         providerSettingsForm: { placeholder: "vibe-app-server", clearWhenEmpty: "omit" },
       }),
     ),

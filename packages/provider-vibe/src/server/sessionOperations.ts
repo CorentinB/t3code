@@ -29,7 +29,7 @@ import {
 import { buildSnapshotMessages, VIBE_DRIVER_KIND } from "./sessionProjector.ts";
 import type { VibeRpcError } from "./stdioHost.ts";
 
-const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
+export const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
 export type RpcCaller = (
   method: string,
   params: Record<string, unknown>,
@@ -74,16 +74,6 @@ export class VibeUserError extends Schema.TaggedError<VibeUserError>()("VibeUser
   override get message(): string {
     const setting = this.setting ? ` ${this.setting} in Vibe` : "";
     return `${userProblems[this.problem]}${setting}, then send the message again.`;
-  }
-}
-
-/** Why T3 or Vibe ended the session, in T3's words. T3 shows its message in the thread. */
-export class VibeSessionClosedError extends Schema.TaggedError<VibeSessionClosedError>()(
-  "VibeSessionClosedError",
-  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
-) {
-  override get message(): string {
-    return this.detail;
   }
 }
 

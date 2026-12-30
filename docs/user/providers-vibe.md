@@ -5,7 +5,7 @@ Use the native Vibe Server on the machine running your T3 Code environment. Mist
 ## Set up Vibe
 
 1. Install Mistral Vibe with `vibe-app-server`. Run `vibe` as the user running T3 Code and sign in.
-2. In **Settings → Providers**, select the environment and enable **Mistral Vibe**. Set **Binary path** if `vibe-app-server` is outside the server's `PATH`.
+2. In **Settings → Providers**, select the environment and enable **Mistral Vibe**. Set **Command** if `vibe-app-server` is outside the server's `PATH`.
 3. Refresh the provider and choose a model in a new thread. For a custom model, enter its alias from your Vibe configuration. Refresh again after changing your Vibe models.
 
 T3 Code ignores `MISTRAL_API_KEY` and `VIBE_*` variables inherited from the server. Set them in the provider instance's **Environment variables**. Give each instance its own `VIBE_HOME` to keep configurations and histories separate.

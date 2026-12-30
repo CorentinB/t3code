@@ -45,6 +45,7 @@ import {
   type VibeHost,
   type VibeNotification,
   type VibeServerRequest,
+  VibeSessionClosedError,
 } from "./stdioHost.ts";
 import {
   applyVibeJsonPatch,
@@ -58,7 +59,6 @@ import {
   VibeCallbackCallParams,
   VibeHistoryEntryAddedParams,
   VibeHistoryEntryUpdatedParams,
-  VibeSessionOpenResult,
   type VibePublicTurn,
   VibeStatsUpdatedParams,
   VibeTurnCompletedParams,
@@ -73,9 +73,9 @@ import {
   rewindVibeThread,
   vibeThreadSnapshot,
   decodeReply,
+  decodeSessionOpen,
   describeRpcError,
   isVibeUserError,
-  VibeSessionClosedError,
   protocolError,
   userError,
 } from "./sessionOperations.ts";
@@ -94,7 +94,6 @@ import {
   type PendingSteerEntry,
 } from "./sessionProjector.ts";
 
-const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
 const decodeTurnStart = Schema.decodeUnknownEffect(VibeTurnStartResult);
 const decodeTurnSteer = Schema.decodeUnknownEffect(VibeTurnSteerResult);
 const decodeEntryAdded = Schema.decodeUnknownOption(VibeHistoryEntryAddedParams);
@@ -161,7 +160,7 @@ const vibeQuoteSource = (text: string) => (/\bVibe\b/.test(text) ? undefined : "
 type InboxMessage =
   | { readonly type: "notification"; readonly notification: VibeNotification }
   | { readonly type: "server_request"; readonly request: VibeServerRequest }
-  | { readonly type: "closed"; readonly reason: Error };
+  | { readonly type: "closed"; readonly reason: VibeSessionClosedError };
 
 export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
   options: VibeAdapterOptions,
@@ -509,7 +508,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         Queue.offerUnsafe(inbox, { type: "closed", reason });
       });
 
-      yield* updateSession("ready", null);
+      yield* updateSession("ready");
 
       const rpc = (method: string, params: Record<string, unknown>, timeoutMs?: number) =>
         channel
@@ -782,7 +781,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
                   ? "usage_limit"
                   : "provider_error",
             message: detail ?? "Mistral Vibe turn failed.",
-            quotedFrom: detail && vibeQuoteSource(detail),
+            quotedFrom: disposition === "reusable" ? detail && vibeQuoteSource(detail) : undefined,
           });
           yield* emit({
             type: "turn.terminal",
@@ -852,13 +851,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             yield* finish(turn, "failed", msg.reason.message, "broken");
           } else yield* updateSession("error", msg.reason.message);
           for (const cb of pendingCallbacks.values()) yield* settlePendingCallback(cb, "cancelled");
-          yield* Queue.fail(
-            events,
-            protocolError(
-              msg.reason.message,
-              new VibeSessionClosedError({ detail: msg.reason.message, cause: msg.reason }),
-            ),
-          );
+          yield* Queue.fail(events, protocolError(msg.reason.message, msg.reason));
           return;
         }
         if (broken || closed) return;
@@ -1153,11 +1146,20 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* channel.close;
       });
 
-      const abandonSession = (reason: string) =>
-        stopSession.pipe(
+      // A server that stopped by itself says why. Otherwise the caller's reason must win over the
+      // close that stopping an unresponsive server causes.
+      const abandonSession = (reason: string, cause?: unknown) =>
+        Effect.sync(unsubClose).pipe(
+          Effect.andThen(stopSession),
           Effect.andThen(
             eventPermit.withPermits(1)(
-              handleInboxMessage({ type: "closed", reason: new Error(reason) }),
+              handleInboxMessage({
+                type: "closed",
+                reason: new VibeSessionClosedError({
+                  detail: knownProviderFailureMessage(cause) ?? reason,
+                  cause,
+                }),
+              }),
             ),
           ),
           Effect.uninterruptible,
@@ -1361,9 +1363,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           if (deferred) yield* syncModelAndPolicy(args.modelSelection, undefined);
         }).pipe(
           Effect.onError((cause) =>
-            abandonSession(
-              knownProviderFailureMessage(cause) ?? "Could not verify Vibe runtime settings",
-            ),
+            abandonSession("Could not verify Vibe runtime settings", cause),
           ),
         );
         liveChildren.clear();
@@ -1391,7 +1391,9 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             const history = yield* readVibeHistory(rpc, requestedId, {
               state: opened.state,
               turnId: nativeId,
-            }).pipe(Effect.onError(() => abandonSession("Cannot read the resumed Vibe turn")));
+            }).pipe(
+              Effect.onError((cause) => abandonSession("Cannot read the resumed Vibe turn", cause)),
+            );
             for (const entry of history) {
               const id = asString(entry.id);
               if (id && entry.turnId === nativeId) entries.set(id, entry);
@@ -1431,7 +1433,9 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             return yield* protocolError("The Vibe session already has an active turn");
           }
           yield* interrupt(nativeSessionId, status.activeTurnId).pipe(
-            Effect.onError(() => abandonSession("Failed to interrupt the previous Vibe turn")),
+            Effect.onError((cause) =>
+              abandonSession("Failed to interrupt the previous Vibe turn", cause),
+            ),
           );
         }
         if (requestedId && !restartLoad && !resume) {
@@ -1473,7 +1477,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             };
 
         yield* syncBackground(nativeSessionId, opened.state, true);
-        yield* updateSession("ready", null);
+        yield* updateSession("ready");
         return thread;
       });
 
@@ -1636,7 +1640,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             if (Exit.isFailure(result)) {
               yield* eventPermit.withPermits(1)(drainEvents);
               const error = Option.getOrUndefined(Cause.findErrorOption(result.cause))?.cause;
-              if (!wasRefused(error)) yield* abandonSession("Vibe did not confirm the turn start");
+              if (!wasRefused(error))
+                yield* abandonSession("Vibe did not confirm the turn start", result.cause);
               else if (!handoff) setOffered(false);
               return yield* Effect.failCause(result.cause);
             }
@@ -1862,8 +1867,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           );
           if (load.completed) return yield* release;
           yield* interrupt(load.sessionId, load.nativeId).pipe(
-            Effect.onError(() =>
-              abandonSession("Vibe did not confirm interruption of a resumed turn"),
+            Effect.onError((cause) =>
+              abandonSession("Vibe did not confirm interruption of a resumed turn", cause),
             ),
             Effect.ignore,
             Effect.andThen(release),

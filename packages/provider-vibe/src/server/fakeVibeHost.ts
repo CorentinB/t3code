@@ -7,6 +7,7 @@ import type { VibeSettings } from "../settings.ts";
 import {
   isVibeRpcError,
   VibeRpcError,
+  VibeSessionClosedError,
   type VibeChannel,
   type VibeHost,
   type VibeNotification,
@@ -86,7 +87,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
 
     const notificationHandlers = new Set<(n: VibeNotification) => void>();
     const serverRequestHandlers = new Set<(r: VibeServerRequest) => void>();
-    const closeHandlers = new Set<(reason: Error) => void>();
+    const closeHandlers = new Set<(reason: VibeSessionClosedError) => void>();
     const requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }> =
       [];
     const historyBySession = new Map<string, Array<Record<string, unknown>>>();
@@ -140,18 +141,18 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       });
     };
 
+    const dispatchClose = (detail: string) =>
+      Effect.sync(() => {
+        const reason = new VibeSessionClosedError({ detail });
+        for (const handler of closeHandlers) handler(reason);
+      });
+
     const controls: FakeVibeChannelControls = {
       sessionId: () => currentSessionId,
       emitNotification,
       sendServerRequest,
       emitTextTurn,
-      disconnect: (reason = "Fake Vibe transport crashed") =>
-        Effect.sync(() => {
-          const err = new Error(reason);
-          for (const handler of closeHandlers) {
-            handler(err);
-          }
-        }),
+      disconnect: (reason = "Fake Vibe transport crashed") => dispatchClose(reason),
       requests,
     };
 
@@ -186,7 +187,8 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
           let policy = "ask";
           let activeModel = { alias: "test-model", thinking: "high" };
           const channel: VibeChannel = {
-            close: Effect.void,
+            // The real close waits for the process, so the adapter sees the event first.
+            close: dispatchClose("Vibe channel closed").pipe(Effect.andThen(Effect.yieldNow)),
             readSettings: () => Effect.sync(() => options.settings?.() ?? ""),
             initializeResult: {
               serverInfo: { name: "vibe-app-server", version: "3.2.2" },

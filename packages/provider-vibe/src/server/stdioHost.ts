@@ -50,6 +50,16 @@ export class VibeRpcError extends Schema.TaggedError<VibeRpcError>()("VibeRpcErr
   }
 }
 
+/** Why T3 or Vibe ended the session, in T3's words. T3 shows its message in the thread. */
+export class VibeSessionClosedError extends Schema.TaggedError<VibeSessionClosedError>()(
+  "VibeSessionClosedError",
+  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export const isVibeRpcError = Schema.is(VibeRpcError);
 const decodeInitializeResult = Schema.decodeUnknownOption(VibeInitializeResultSchema);
 const jsonLine = Schema.fromJsonString(Schema.Unknown);
@@ -94,7 +104,7 @@ export interface VibeChannel {
   ) => Effect.Effect<void, VibeRpcError>;
   readonly onNotification: (handler: (notification: VibeNotification) => void) => () => void;
   readonly onServerRequest: (handler: (request: VibeServerRequest) => void) => () => void;
-  readonly onClose: (handler: (reason: Error) => void) => () => void;
+  readonly onClose: (handler: (reason: VibeSessionClosedError) => void) => () => void;
 }
 
 interface VibeChannelOptions {
@@ -120,13 +130,12 @@ interface PendingRpc {
   readonly deferred: Deferred.Deferred<unknown, VibeRpcError>;
 }
 
-/** Vibe's own output stays in the cause: the message reaches the thread. */
 function exitError(code: number | undefined, stderr: string) {
   const status = code === undefined ? "" : ` with code ${code}`;
-  return new Error(
-    `The Mistral Vibe server stopped${status}. ${providerProcessExitGuidance(stderr)}`,
-    { cause: stderr },
-  );
+  return new VibeSessionClosedError({
+    detail: `The Mistral Vibe server stopped${status}. ${providerProcessExitGuidance(stderr)}`,
+    cause: stderr,
+  });
 }
 
 const terminateProcessGroup = Effect.fn("VibeHost.terminateProcessGroup")(function* (
@@ -239,10 +248,10 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       const pending = new Map<number, PendingRpc>();
       const notifications = new Set<(n: VibeNotification) => void>();
       const requests = new Set<(r: VibeServerRequest) => void>();
-      const closeHandlers = new Set<(reason: Error) => void>();
+      const closeHandlers = new Set<(reason: VibeSessionClosedError) => void>();
       const stderrLines: string[] = [];
-      let failure: Error | undefined;
-      const fail = (reason: Error) => {
+      let failure: VibeSessionClosedError | undefined;
+      const fail = (reason: VibeSessionClosedError) => {
         if (failure) return;
         failure = reason;
         for (const call of pending.values()) {
@@ -262,12 +271,17 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       const close = Scope.close(scope, Exit.void);
       yield* Scope.addFinalizer(
         scope,
-        Effect.sync(() => fail(new Error("Vibe channel closed"))),
+        Effect.sync(() => fail(new VibeSessionClosedError({ detail: "Vibe channel closed" }))),
       );
-      const stop = (reason: Error) => Effect.sync(() => fail(reason)).pipe(Effect.andThen(close));
+      const stop = (reason: VibeSessionClosedError) =>
+        Effect.sync(() => fail(reason)).pipe(Effect.andThen(close));
       const send = Effect.fnUntraced(function* (message: unknown) {
         if (failure)
-          return yield* new VibeRpcError({ operation: "writeFrame", detail: failure.message });
+          return yield* new VibeRpcError({
+            operation: "writeFrame",
+            detail: failure.message,
+            cause: failure,
+          });
         const frame = yield* encodeJsonLine(message).pipe(
           Effect.mapError(
             (cause) =>
@@ -306,7 +320,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
           return;
         }
         // Snapshots can carry the only notice that a background process started.
-        yield* stop(new Error(detail));
+        yield* stop(new VibeSessionClosedError({ detail }));
       });
       const handleStdoutLine = (line: string) => {
         const decodedLine = decodeJsonLine(line);
@@ -417,7 +431,12 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       }).pipe(
         Effect.matchCauseEffect({
           onFailure: (cause) =>
-            stop(new Error("Could not read from the Mistral Vibe server", { cause })),
+            stop(
+              new VibeSessionClosedError({
+                detail: "Could not read from the Mistral Vibe server",
+                cause,
+              }),
+            ),
           onSuccess: () => stopAfterExit,
         }),
         Effect.forkIn(scope),

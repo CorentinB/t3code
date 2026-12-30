@@ -75,6 +75,8 @@ function isBounded(rule: string, isShell: boolean) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
   if (scope === "exact") return true;
+  // "\ls" skips a shell alias. Only "\\server" starts a Windows path.
+  if (isShell) rule = rule.replace(/^\\(?!\\)/, "");
   if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) {
     if (!isShell) return !/^[A-Za-z]?[*?[]/.test(rule);
     // Vibe applies wildcards to lines it finds no command in. One such as "declare" can still

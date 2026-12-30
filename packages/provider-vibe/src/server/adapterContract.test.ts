@@ -131,9 +131,9 @@ AdapterContract.suite("VibeAdapter", {
             sessionId: fake.sessionId(),
             status: "failed",
             error: {
-              message: "Request failed",
-              code: "backend_error",
-              details: { httpStatus: 429 },
+              message: "Payment required",
+              code: "model_billing_denied",
+              details: { httpStatus: 402 },
             },
           },
         });

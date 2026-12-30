@@ -19,7 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 
-import { makeVibeHost, type VibeHost, VibeRpcError } from "./stdioHost.ts";
+import { makeVibeHost, type VibeHost, VibeRpcError, VibeSessionClosedError } from "./stdioHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
 import { buildVibeContentBlocks } from "./sessionOperations.ts";
 import { readVibeSettings } from "./settingsFiles.ts";
@@ -159,6 +159,7 @@ describe("VibeAdapter", () => {
           allowlist_extra: [
             "vibe-path:exact:/",
             "[ -f a ]\n[ -f b* ]",
+            "\\ls *.txt > out.txt",
             '[[ "$X" =~ ^[a-z]*$ ]]',
             "[void][IO.Path]::Combine($a, '*.txt')",
           ],
@@ -845,9 +846,17 @@ describe("VibeAdapter", () => {
   it.effect("stops a session when Vibe starts work but does not confirm the turn", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        for (const code of ["timeout", "internal_error"]) {
+        const crash = new VibeSessionClosedError({ detail: "The Mistral Vibe server stopped." });
+        const unconfirmed = "Vibe did not confirm the turn start";
+        for (const { code, cause, reason, frozen } of [
+          { code: "timeout", reason: unconfirmed, frozen: true },
+          { code: "internal_error", reason: unconfirmed },
+          { code: undefined, cause: crash, reason: crash.detail },
+        ]) {
           const { host, fake } = yield* makeFakeVibeHost({
             onRequest: ({ method, fake }) => {
+              if (frozen && method === "session/stop")
+                return new VibeRpcError({ operation: method, detail: "Timed out", code });
               if (method !== "turn/start") return;
               const sessionId = fake.sessionId();
               fake.emitNotification("turn/started", {
@@ -858,6 +867,7 @@ describe("VibeAdapter", () => {
                 operation: method,
                 detail: "Failed after start",
                 code,
+                cause,
               });
             },
           });
@@ -873,6 +883,7 @@ describe("VibeAdapter", () => {
             params: { sessionId: fake.sessionId() },
           });
           assert.isTrue(Exit.isFailure(yield* client.awaitStreamExit()));
+          assert.equal(client.session.providerSession.lastError, reason);
         }
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
@@ -1141,6 +1152,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     process.exit(1);
   }
   if (message?.id === undefined) return;
+  if (message.method === "last") {
+    // The answer reaches T3 just after the exit makes its next write fail.
+    const answer = JSON.stringify({id:message.id,jsonrpc:"2.0",result:"kept"});
+    require("node:child_process").spawn("sh", ["-c", 'sleep 0.05; echo "$0"', answer], {
+      stdio: ["ignore", "inherit", "ignore"],
+    });
+    process.exit(0);
+  }
   const response = first ? {error:{code:-32603,message:"Startup failed"}} : {result:{pid:process.pid}};
   console.log(JSON.stringify({id:message.id,jsonrpc:"2.0",...response}));
 });
@@ -1161,6 +1180,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
           assert.include(failure.detail, "stopped with code 1");
           assert.notInclude(failure.detail, "private");
           assert.deepEqual(yield* other.request("config/read", {}), neighbor);
+          const [last] = yield* Effect.all(
+            [
+              other.request("last", {}),
+              other.request("unread", { text: "x".repeat(1024 * 1024) }).pipe(Effect.exit),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.equal(last, "kept");
           const replacement = yield* host.openChannel();
           assert.notDeepEqual(yield* replacement.request("config/read", {}), neighbor);
         }),
