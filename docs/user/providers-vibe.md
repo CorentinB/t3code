@@ -31,4 +31,4 @@ If a subagent finishes after the reply, its result appears in the thread. Send a
 
 Copying a thread starts a new Vibe session with the conversation context. Reopen the session to pick up changes to MCP servers. Vibe can compact context automatically. Native goals and manual compaction are unavailable.
 
-Turn on **Show in Usage** to include [session totals](./usage.md) from this environment.
+Turn on **Show in [Usage](./usage.md)** to include this environment. Each session counts once, on the day of its last update.

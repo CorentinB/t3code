@@ -1,7 +1,6 @@
 import { makeJsonlFramer, type OversizedRecord } from "./jsonlFramer.ts";
 import { providerProcessExitGuidance } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
-import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScope, trackAgentProcess } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -108,7 +107,7 @@ export interface VibeChannel {
 }
 
 interface VibeChannelOptions {
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
+  readonly environment?: NodeJS.ProcessEnv;
   readonly startupTimeoutMs?: number;
   readonly interactive?: boolean;
 }
@@ -183,11 +182,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
     openOptions?: VibeChannelOptions,
   ) {
     const startupTimeoutMs = openOptions?.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
-    const policy = openOptions?.runtimePolicy;
-    const environment = {
-      ...options.environment,
-      ...ProviderAdapter.runtimePolicyEnvironment(policy),
-    };
+    const environment = { ...options.environment, ...openOptions?.environment };
     const launch = yield* agentScope.wrap({
       command: options.binaryPath || "vibe-app-server",
       args: [],

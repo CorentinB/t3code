@@ -35,6 +35,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
+import { LISTENER_OWNER_ENV, listenerOwner } from "@t3tools/provider-core/server/listenerOwner";
 import { T3_CODE_BROWSER_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
@@ -485,7 +486,12 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       const channel: VibeChannel = yield* options.host
         .openChannel({
           interactive: true,
-          runtimePolicy: input.runtimePolicy,
+          environment: {
+            ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
+            // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
+            T3CODE_THREAD_ID: input.threadId,
+            [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
+          },
           startupTimeoutMs: options.requestTimeoutMs ?? 25_000,
         })
         .pipe(
