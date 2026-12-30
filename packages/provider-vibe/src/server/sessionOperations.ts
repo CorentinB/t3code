@@ -76,6 +76,17 @@ export class VibeUserError extends Schema.TaggedError<VibeUserError>()("VibeUser
     return `${userProblems[this.problem]}${setting}, then send the message again.`;
   }
 }
+
+/** Why T3 or Vibe ended the session, in T3's words. T3 shows its message in the thread. */
+export class VibeSessionClosedError extends Schema.TaggedError<VibeSessionClosedError>()(
+  "VibeSessionClosedError",
+  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
 export const isVibeUserError = Schema.is(VibeUserError);
 
 export const userError = (

@@ -74,10 +74,14 @@ const allowedByDefault = new Set([
 function isBounded(rule: string, isShell: boolean) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
-  // Vibe compares other shell rules with the exact text of a command. Their wildcards only
-  // match lines that run no program, such as "unset".
-  if (scope === "exact" || (isShell && !grant)) return true;
-  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) return !/^[A-Za-z]?[*?[]/.test(rule);
+  if (scope === "exact") return true;
+  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) {
+    if (!isShell) return !/^[A-Za-z]?[*?[]/.test(rule);
+    // Vibe applies wildcards to lines it finds no command in. One such as "declare" can still
+    // run any program. A saved shell test also starts with "[...]", but has a "]" after any "*".
+    const glob = rule.replace(/\[!?\]?[^\]]*\]/g, "?");
+    return !/^(?:\*|[?\s]+\*[^\]]*$)/.test(glob);
+  }
   const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.

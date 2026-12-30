@@ -31,6 +31,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
+  knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
@@ -71,8 +72,10 @@ import {
   readVibeHistory,
   rewindVibeThread,
   vibeThreadSnapshot,
+  decodeReply,
   describeRpcError,
   isVibeUserError,
+  VibeSessionClosedError,
   protocolError,
   userError,
 } from "./sessionOperations.ts";
@@ -248,7 +251,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
 
       const updateSession = Effect.fnUntraced(function* (
         status: OrchestrationV2ProviderSession["status"],
-        lastError: string | null = session.lastError,
+        lastError: string | null = null,
       ) {
         session = { ...session, status, lastError, updatedAt: yield* DateTime.now };
         yield* emit({
@@ -762,28 +765,25 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
         });
-        const failure =
-          status === "failed"
-            ? makeProviderFailure({
-                class:
-                  disposition === "broken"
-                    ? "transport_error"
-                    : usageLimited
-                      ? "usage_limit"
-                      : "provider_error",
-                message: detail ?? "Mistral Vibe turn failed.",
-                quotedFrom: detail && vibeQuoteSource(detail),
-              })
-            : null;
-        // T3 ignores the failure's class when the session shows another message.
+        // The failure item already shows a turn's error. The session keeps only what broke it.
         yield* updateSession(
           disposition === "broken" ? "error" : pendingCallbacks.size ? "waiting" : "ready",
-          failure?.message ?? detail ?? null,
+          disposition === "broken" && status === "failed" ? detail : null,
         );
         const childTurnsContinue = disposition === "reusable" && liveChildren.size > 0;
         active = undefined;
 
-        if (failure) {
+        if (status === "failed") {
+          const failure = makeProviderFailure({
+            class:
+              disposition === "broken"
+                ? "transport_error"
+                : usageLimited
+                  ? "usage_limit"
+                  : "provider_error",
+            message: detail ?? "Mistral Vibe turn failed.",
+            quotedFrom: detail && vibeQuoteSource(detail),
+          });
           yield* emit({
             type: "turn.terminal",
             driver: VIBE_DRIVER_KIND,
@@ -796,7 +796,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             ...(childTurnsContinue ? { childTurnsContinue: true } : {}),
             threadDisposition: disposition,
           });
-        } else if (status !== "failed") {
+        } else {
           yield* emit({
             type: "turn.terminal",
             driver: VIBE_DRIVER_KIND,
@@ -852,7 +852,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             yield* finish(turn, "failed", msg.reason.message, "broken");
           } else yield* updateSession("error", msg.reason.message);
           for (const cb of pendingCallbacks.values()) yield* settlePendingCallback(cb, "cancelled");
-          yield* Queue.fail(events, protocolError(msg.reason.message, msg.reason));
+          yield* Queue.fail(
+            events,
+            protocolError(
+              msg.reason.message,
+              new VibeSessionClosedError({ detail: msg.reason.message, cause: msg.reason }),
+            ),
+          );
           return;
         }
         if (broken || closed) return;
@@ -1321,7 +1327,11 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               ...(reasoningEffort ? { reasoningEffort } : {}),
               sessionOnly: true,
             });
-        const opened = yield* trackSettings(open.pipe(Effect.flatMap(decodeSessionOpen)));
+        const opened = yield* trackSettings(
+          open.pipe(
+            Effect.flatMap(decodeReply(decodeSessionOpen, "Unexpected Vibe session reply")),
+          ),
+        );
 
         if (requestedId && opened.state.session.id !== requestedId)
           return yield* protocolError("Vibe resumed a different session");
@@ -1349,7 +1359,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               return yield* userError("agent_profile");
           }
           if (deferred) yield* syncModelAndPolicy(args.modelSelection, undefined);
-        }).pipe(Effect.onError(() => abandonSession("Could not verify Vibe runtime settings")));
+        }).pipe(
+          Effect.onError((cause) =>
+            abandonSession(
+              knownProviderFailureMessage(cause) ?? "Could not verify Vibe runtime settings",
+            ),
+          ),
+        );
         liveChildren.clear();
         children.clear();
         processes.clear();
@@ -1531,7 +1547,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               firstRunOrdinal: thread.firstRunOrdinal ?? turnInput.runOrdinal,
               lastRunOrdinal: turnInput.runOrdinal,
             });
-            yield* updateSession("running", null);
+            yield* updateSession("running");
             if (recovered) {
               for (const entry of entries.values()) yield* publishEntry(turn, entry);
             }
@@ -1612,13 +1628,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           sessionId: nativeSessionId!,
           message: blocks,
           clientUserMessageId: turnInput.message.messageId,
-        }).pipe(
-          Effect.flatMap((raw) =>
-            decodeTurnStart(raw).pipe(
-              Effect.mapError((cause) => protocolError("Invalid turn/start response", cause)),
-            ),
-          ),
-        );
+        }).pipe(Effect.flatMap(decodeReply(decodeTurnStart, "Invalid turn/start response")));
         yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             yield* holdEvents;

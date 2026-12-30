@@ -21,7 +21,7 @@ Existing Vibe threads configured through [ACP](./providers-acp.md) keep using AC
 Outside **Full access**, T3 Code checks your Vibe settings before each message and stops if they would skip approvals:
 
 - `permission = "always"` on tools such as shell commands, web fetches and MCP tools.
-- `allowlist` or `allowlist_extra` rules for file or subagent tools that start with a wildcard, such as `*`, `*.md` or `/*`. For files, use a full path such as `/home/me/project/docs/*` instead.
+- `allowlist` or `allowlist_extra` rules that are not tied to a command, folder or subagent, such as `*`, `*.md` or `/*`. For files, use a full path such as `/home/me/project/docs/*` instead.
 
 Remove the setting named in the error and send the message again. The first message after you edit these settings or choose **Always allow** can take longer to start. Vibe applies edits to tool rules immediately, so a change you make while the agent is working takes effect before T3 Code can check it. A policy your organization changes during a session can also take effect before T3 Code checks it.
 

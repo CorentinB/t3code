@@ -11,6 +11,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { threadErrorSummary } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -155,7 +156,12 @@ describe("VibeAdapter", () => {
         bash: {
           allowlist: ["git status", "npm *", "[", "/opt/tools/*"],
           // What Vibe saves when the user always allows "ls /" and a shell test.
-          allowlist_extra: ["vibe-path:exact:/", '[[ "$X" =~ ^[a-z]*$ ]]'],
+          allowlist_extra: [
+            "vibe-path:exact:/",
+            "[ -f a ]\n[ -f b* ]",
+            '[[ "$X" =~ ^[a-z]*$ ]]',
+            "[void][IO.Path]::Combine($a, '*.txt')",
+          ],
         },
       };
       let file: Record<string, unknown> = safe;
@@ -193,6 +199,11 @@ describe("VibeAdapter", () => {
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
+        ["bash", { allowlist: ["*"] }],
+        ["bash", { allowlist: ["/*/*"] }],
+        ["powershell", { allowlist: ["C:\\*"] }],
+        ["bash", { allowlist: ["[ -~ ]*"] }],
+        ["bash", { allowlist: ["[a-z]*[a-z]*"] }],
         ["task", { allowlist: ["[!0]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
@@ -243,8 +254,11 @@ describe("VibeAdapter", () => {
         const { terminal } = yield* thread.turn("hello");
         assert.equal(terminal.status, "failed");
         assert.include(terminal.failure?.message ?? "", expected);
-        // T3 drops the failure's class, and its usage limit, when these differ.
-        assert.equal(client.session.providerSession.lastError, terminal.failure?.message);
+        const { lastErrorClass } = threadErrorSummary(
+          terminal.failure,
+          client.session.providerSession.lastError,
+        );
+        assert.equal(lastErrorClass, "provider_error");
       }
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -909,7 +923,13 @@ describe("VibeAdapter", () => {
         const thread = yield* client.ensureThread();
         yield* thread.turn("hello");
         yield* fake.disconnect();
-        assert.isTrue(Exit.isFailure(yield* client.awaitStreamExit()));
+        const exit = yield* client.awaitStreamExit();
+        assert.isTrue(Exit.isFailure(exit));
+        if (Exit.isFailure(exit))
+          assert.equal(
+            makeProviderFailure({ cause: exit.cause }).message,
+            client.session.providerSession.lastError,
+          );
         assert.lengthOf(client.terminals(), 1);
         assert.equal(thread.currentProviderThread().status, "idle");
       }),

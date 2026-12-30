@@ -10,6 +10,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -403,7 +404,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         yield* stop(reason);
       });
 
-      yield* Effect.gen(function* () {
+      const reader = yield* Effect.gen(function* () {
         const frame = makeJsonlFramer(MAX_FRAME_CHARS);
         const consume = Effect.fnUntraced(function* (chunk: string) {
           for (const line of frame(chunk)) {
@@ -424,7 +425,14 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
 
       yield* Stream.fromQueue(outgoing).pipe(
         Stream.run(child.stdin),
-        Effect.catchCause(() => stopAfterExit),
+        // Vibe can answer and exit before it reads the next request. Finish reading first.
+        Effect.catchCause(() =>
+          Fiber.await(reader).pipe(
+            Effect.timeoutOption(Duration.millis(250)),
+            Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+            Effect.andThen(stopAfterExit),
+          ),
+        ),
         Effect.forkIn(scope),
       );
 
