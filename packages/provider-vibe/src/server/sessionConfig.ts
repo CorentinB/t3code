@@ -69,10 +69,14 @@ function isBounded(rule: string, matchesFiles: boolean) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
   if (scope === "exact") return true;
-  // Vibe saves an approved shell test as is. "[ -f a ]" only matches itself or one character,
-  // but a wildcard after the bracket reaches other commands.
-  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule))
-    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^(?:[*?]|\[[^\]]*\].*[*?])/).test(rule);
+  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) {
+    if (matchesFiles) return !/^[A-Za-z]?[*?[]/.test(rule);
+    if (/^[*?]/.test(rule)) return false;
+    // Vibe saves an approved shell test as is, then reads "[...]" as one character.
+    // What follows must still name something, like the closing "]" of "[[ $f == [a-z]* ]]".
+    const glob = rule.replace(/\[!?\]?[^\]]*\]/g, "?");
+    return !glob.startsWith("?") || /^\?(?:[^*?]*$|.*\]|\s+[^\s*?]|[^\s\w*?])/s.test(glob);
+  }
   const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.
@@ -101,15 +105,16 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     aliases = undefined;
   });
   const readCatalog = Effect.fnUntraced(function* (sessionId?: string) {
-    const { config } = yield* rpc("config/read", sessionId ? { sessionId } : { cwd }).pipe(
-      Effect.flatMap(decodeConfig),
+    const raw = yield* rpc("config/read", sessionId ? { sessionId } : { cwd });
+    const { config } = yield* decodeConfig(raw).pipe(
       Effect.mapError((cause) => protocolError("Cannot verify Vibe model settings", cause)),
     );
     return (catalog = config);
   });
   const readEffectiveConfig = Effect.fnUntraced(function* (sessionId: string) {
-    const { config } = yield* rpc("config/effective/read", { sessionId }).pipe(
-      Effect.flatMap(decodeEffectiveConfig),
+    const raw = yield* rpc("config/effective/read", { sessionId });
+    const { config } = yield* decodeEffectiveConfig(raw).pipe(
+      Effect.mapError((cause) => protocolError("Cannot verify Vibe tool settings", cause)),
     );
     aliases = { sessionId, values: config.catalog_model_aliases ?? {} };
     return config;
@@ -139,27 +144,25 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     const findModel = (slug?: string) =>
       catalog?.models?.find((m) => m.alias === slug) ??
       (catalog?.activeModel?.alias === slug ? catalog?.activeModel : undefined);
-    let model = findModel(modelAlias);
-    // Vibe answers without the models it is still downloading. Only a session can wait for them.
-    if (!model && modelAlias && sessionId) {
-      yield* rpc("session/ready/wait", { sessionId, modelCatalog: true });
-      yield* readCatalog(sessionId);
-      model = findModel(modelAlias);
-    }
-    if (!model && modelAlias && sessionId) {
-      if (aliases?.sessionId !== sessionId)
-        yield* readEffectiveConfig(sessionId).pipe(
-          Effect.mapError((cause) => protocolError("Cannot verify Vibe model aliases", cause)),
-        );
-      const requested = modelAlias;
+    const followAlias = () => {
+      if (aliases?.sessionId !== sessionId) return;
+      const requested = modelAlias ?? "";
       const matches = Object.entries(aliases?.values ?? {}).filter(([, names]) =>
         names.includes(requested),
       );
-      if (matches.length === 1) {
-        modelAlias = matches[0]![0];
-        model = findModel(modelAlias);
+      if (matches.length === 1) modelAlias = matches[0]![0];
+    };
+    if (!findModel(modelAlias)) followAlias();
+    // Vibe answers without the models it is still downloading. Only a session can wait for them.
+    if (!findModel(modelAlias) && modelAlias && sessionId) {
+      yield* rpc("session/ready/wait", { sessionId, modelCatalog: true });
+      yield* readCatalog(sessionId);
+      if (!findModel(modelAlias)) {
+        yield* readEffectiveConfig(sessionId);
+        followAlias();
       }
     }
+    const model = findModel(modelAlias);
     // Catalog aliases are only exposed after session/start.
     if (!model && !sessionId && reasoningEffort)
       return { modelAlias, reasoningEffort: undefined, deferred: true };
@@ -169,8 +172,8 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
   });
 
   const readRuntime = Effect.fnUntraced(function* (sessionId: string, mode: RuntimeMode) {
-    const { runtime } = yield* rpc("runtime/read", { sessionId }).pipe(
-      Effect.flatMap(decodeRuntime),
+    const raw = yield* rpc("runtime/read", { sessionId });
+    const { runtime } = yield* decodeRuntime(raw).pipe(
       Effect.mapError((cause) => protocolError("Cannot verify Vibe runtime settings", cause)),
     );
     const expected = vibeApprovalPolicyForRuntimeMode(mode);
@@ -184,11 +187,7 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     }
     // runtime/read lists tool names only. A tool can bypass the session's ask policy.
     if (mode !== "full-access") {
-      const config = yield* readEffectiveConfig(sessionId).pipe(
-        Effect.mapError((cause) =>
-          protocolError(`Cannot safely use ${mode}. Cannot verify Vibe tool settings.`, cause),
-        ),
-      );
+      const config = yield* readEffectiveConfig(sessionId);
       // Vibe keys MCP tools by their configured names, including server aliases.
       for (const [name, tool] of Object.entries(config.tools)) {
         // The name comes from the user's file and reaches the thread.

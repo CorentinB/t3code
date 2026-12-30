@@ -1,4 +1,5 @@
 import { makeJsonlFramer, type OversizedRecord } from "./jsonlFramer.ts";
+import { providerProcessExitGuidance } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScope, trackAgentProcess } from "@t3tools/shared/AgentScope";
@@ -118,16 +119,13 @@ interface PendingRpc {
   readonly deferred: Deferred.Deferred<unknown, VibeRpcError>;
 }
 
-function formatExitDetail(code: number | undefined, stderrLines: ReadonlyArray<string>): string {
-  const tail = [...stderrLines]
-    .reverse()
-    .find((line) => line.trim().length > 0)
-    ?.trim();
-  const exitLabel =
-    code !== undefined && Number.isFinite(code) ? `exit code ${code}` : "closed stdout";
-  return tail
-    ? `vibe-app-server exited unexpectedly (${exitLabel}): ${tail}`
-    : `vibe-app-server exited unexpectedly (${exitLabel})`;
+/** Vibe's own output stays in the cause: the message reaches the thread. */
+function exitError(code: number | undefined, stderr: string) {
+  const status = code === undefined ? "" : ` with code ${code}`;
+  return new Error(
+    `The Mistral Vibe server stopped${status}. ${providerProcessExitGuidance(stderr)}`,
+    { cause: stderr },
+  );
 }
 
 const terminateProcessGroup = Effect.fn("VibeHost.terminateProcessGroup")(function* (
@@ -405,14 +403,17 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         yield* consume("\n");
       }).pipe(
         Effect.matchCauseEffect({
-          onFailure: (cause) => stop(new Error(`vibe-app-server stdout error: ${String(cause)}`)),
+          onFailure: (cause) =>
+            stop(new Error("Could not read from the Mistral Vibe server", { cause })),
           onSuccess: Effect.fnUntraced(function* () {
             const exitCode = yield* Deferred.await(exitDeferred).pipe(
               Effect.timeoutOption(Duration.millis(250)),
               Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
               Effect.map((opt) => (Option.isSome(opt) ? opt.value : undefined)),
             );
-            yield* stop(new Error(formatExitDetail(exitCode, stderrLines)));
+            const reason = exitError(exitCode, stderrLines.join("\n"));
+            yield* Effect.logWarning("Mistral Vibe server stopped", reason);
+            yield* stop(reason);
           }),
         }),
         Effect.forkIn(scope),

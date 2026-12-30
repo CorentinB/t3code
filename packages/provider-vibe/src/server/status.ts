@@ -17,8 +17,13 @@ import {
   vibeModelCapabilities,
   type VibeModelCatalogResult,
 } from "./modelCatalog.ts";
-import type { VibeHost } from "./stdioHost.ts";
-import { VibeSetupStatusResult, decodePolicies, supportedRuntimeModes } from "./protocol.ts";
+import { isVibeRpcError, type VibeHost } from "./stdioHost.ts";
+import {
+  asRecord,
+  VibeSetupStatusResult,
+  decodePolicies,
+  supportedRuntimeModes,
+} from "./protocol.ts";
 
 const VIBE_PRESENTATION = {
   displayName: "Mistral Vibe",
@@ -116,7 +121,11 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
   ).pipe(Effect.timeoutOption(startupTimeoutMs + 5_000), Effect.result);
 
   if (Result.isFailure(probeResult)) {
-    const missing = isCommandMissingCause(probeResult.failure.cause);
+    const { failure } = probeResult;
+    const missing = isCommandMissingCause(failure.cause);
+    const invalidConfig =
+      isVibeRpcError(failure) && asRecord(failure.data)?.kind === "configuration";
+    if (!missing) yield* Effect.logWarning("Mistral Vibe status check failed", failure);
     return snapshot({
       installed: !missing,
       version: null,
@@ -124,7 +133,9 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
       auth: { status: "unknown" },
       message: missing
         ? "Mistral Vibe app-server (`vibe-app-server`) was not found. Install Mistral Vibe on this T3 server host."
-        : `Failed to connect to Mistral Vibe app-server: ${probeResult.failure.message}`,
+        : invalidConfig
+          ? "Mistral Vibe cannot load its settings. Check your Vibe config.toml files."
+          : "Could not connect to Mistral Vibe. Run `vibe` on this host to check that it works.",
     });
   }
   if (Option.isNone(probeResult.success)) {

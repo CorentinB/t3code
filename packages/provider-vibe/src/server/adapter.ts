@@ -152,6 +152,9 @@ interface ChildTurn {
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"] | null;
 }
 
+/** T3's own wording names Vibe already. */
+const vibeQuoteSource = (text: string) => (/\bVibe\b/.test(text) ? undefined : "Mistral Vibe");
+
 type InboxMessage =
   | { readonly type: "notification"; readonly notification: VibeNotification }
   | { readonly type: "server_request"; readonly request: VibeServerRequest }
@@ -775,6 +778,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
                   ? "usage_limit"
                   : "provider_error",
             message: detail ?? "Mistral Vibe turn failed.",
+            quotedFrom: detail && vibeQuoteSource(detail),
           });
           yield* emit({
             type: "turn.terminal",
@@ -1032,6 +1036,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           const base = makeBase(turn, `retry:${retryIndex}`, time);
           const failure = makeProviderFailure({
             message: parsed.value.detail,
+            quotedFrom: vibeQuoteSource(parsed.value.detail),
             class:
               parsed.value.category === "rate_limited"
                 ? "usage_limit"

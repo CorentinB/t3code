@@ -53,7 +53,7 @@ const userProblems = {
   signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
   key_conflict: "Vibe is signed in, but an API key is also set. Remove the key or sign out",
   outdated: "A newer Vibe version saved this conversation. Update Vibe",
-  model: "Vibe did not accept this model or thinking level. Choose another one",
+  model: "Vibe did not accept this model or thinking level. Try again or choose another one",
   thinking_level: "This Vibe model does not offer the selected thinking level. Choose another one",
   agent_profile:
     "Vibe kept a different model or thinking level. Check your active Vibe agent profile",
@@ -80,6 +80,9 @@ export const userError = (
   return protocolError(error.message, error);
 };
 
+const modelRefusal =
+  /^(?:Unknown model: |Model '|This configuration (?:runs|fixes) |The configuration rejected the model choice)/;
+
 /** Names what the user can fix. Vibe's own text stays in the cause. */
 export function describeRpcError(
   method: string,
@@ -96,8 +99,7 @@ export function describeRpcError(
     // When a session opens, only the text tells which choice Vibe refused.
     const policy = params.approvalPolicy ?? asRecord(params.agentConfig)?.approvalPolicy;
     if (policy && cause.detail.includes(`'${policy}'`)) return userError("access_mode", { cause });
-    const model = asString(params.model);
-    if (method === "config/model/write" || (model && cause.detail.includes(model)))
+    if (method === "config/model/write" || modelRefusal.test(cause.detail))
       return userError("model", { cause });
   }
   return protocolError(`Mistral Vibe RPC '${method}' failed`, cause);

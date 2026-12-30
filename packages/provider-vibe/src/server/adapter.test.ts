@@ -145,7 +145,7 @@ describe("VibeAdapter", () => {
           });
           const result = yield* Effect.exit(client.ensureThread());
           assert.isTrue(Exit.isFailure(result));
-          assert.match(String(result), /Cannot safely use|access mode/);
+          assert.match(String(result), /tool settings|access mode/);
           assert.isFalse(fake.requests.some((r) => r.method === "turn/start"));
         }
       }),
@@ -160,7 +160,14 @@ describe("VibeAdapter", () => {
         bash: {
           allowlist: ["git status", "npm *", "[", "/opt/tools/*"],
           // What Vibe saves when the user always allows "ls /" and shell tests.
-          allowlist_extra: ["vibe-path:exact:/", "[ -f a ]", "[[ $f == *.md ]]"],
+          allowlist_extra: [
+            "vibe-path:exact:/",
+            "[ -f a ]",
+            "[ -f [a-z]* ]",
+            '[[ "$X" =~ ^[a-z]*$ ]]',
+            "[ -f a ] && [ -f b* ]",
+            "[regex]::Match($s, 'a?')",
+          ],
         },
       };
       let file: Record<string, unknown> = safe;
@@ -199,6 +206,8 @@ describe("VibeAdapter", () => {
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
         ["bash", { allowlist: ["[ -~ ]*"] }],
+        ["bash", { allowlist: ["[a-z][a-z] *"] }],
+        ["bash", { allowlist: ["[r]m *"] }],
         ["task", { allowlist: ["[!0]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
@@ -1113,7 +1122,10 @@ const first = !fs.existsSync("started");
 fs.writeFileSync("started", "");
 require("node:readline").createInterface({input: process.stdin}).on("line", line => {
   const message = JSON.parse(line);
-  if (message?.method === "crash") process.exit(1);
+  if (message?.method === "crash") {
+    console.error("private");
+    process.exit(1);
+  }
   if (message?.id === undefined) return;
   const response = first ? {error:{code:-32603,message:"Startup failed"}} : {result:{pid:process.pid}};
   console.log(JSON.stringify({id:message.id,jsonrpc:"2.0",...response}));
@@ -1132,7 +1144,8 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
           const neighbor = yield* other.request("config/read", {});
           assert.notDeepEqual(yield* first.request("config/read", {}), neighbor);
           const failure = yield* first.request("crash", {}).pipe(Effect.asVoid, Effect.flip);
-          assert.include(failure.detail, "exited");
+          assert.include(failure.detail, "stopped with code 1");
+          assert.notInclude(failure.detail, "private");
           assert.deepEqual(yield* other.request("config/read", {}), neighbor);
           const replacement = yield* host.openChannel();
           assert.notDeepEqual(yield* replacement.request("config/read", {}), neighbor);
@@ -1812,7 +1825,8 @@ lines.on("line", line => {
           modelAlias: "other-model",
           reasoningEffort: "high",
         });
-        yield* thread.turn("new model", { modelSelection: { instanceId, model: "other-model" } });
+        yield* thread.turn("new model", { modelSelection: { instanceId, model: "old-name" } });
+        assert.isFalse(fake.requests.some((r) => r.method === "session/ready/wait"));
         assert.lengthOf(injections(), 2);
         assert.include(JSON.stringify(injections()[1]?.params.input), "other-model");
         const selectEffort = (value: string) =>
