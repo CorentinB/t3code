@@ -381,7 +381,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         const sessionScoped = runId !== active?.input.runId;
         if (!late) {
           const current = { ...owner, task };
-          if (status === "idle") awaitingResults.push(current);
+          if (!result && !running) awaitingResults.push(current);
           if (running && !previous) children.delete(id);
           children.set(id, { current, awaitingResults, path: path ?? known?.path });
           if (running) liveChildren.add(id);
@@ -1198,17 +1198,21 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
         runtimeMode: RuntimeMode | undefined,
+        startsTurn = false,
       ) {
         if (!nativeSessionId) return;
+        // Vibe rereads tool rules from config.toml on every call, but reports the ones it
+        // loaded with the session until config/reload.
+        const recheck = startsTurn && runtimeMode !== "full-access";
+        if (recheck || (runtimeMode !== currentRuntimeMode && currentRuntimeMode === "refused"))
+          yield* reloadConfig(nativeSessionId);
         if (runtimeMode && runtimeMode !== currentRuntimeMode) {
-          // A live Vibe session retains its effective configuration across edits to config.toml.
-          if (currentRuntimeMode === "refused") yield* reloadConfig(nativeSessionId);
           yield* rpc("session/approvalPolicy/update", {
             sessionId: nativeSessionId,
             approvalPolicy: vibeApprovalPolicyForRuntimeMode(runtimeMode),
           });
         }
-        if (runtimeMode && (runtimeMode !== currentRuntimeMode || runtimeChanged))
+        if (runtimeMode && (recheck || runtimeMode !== currentRuntimeMode || runtimeChanged))
           yield* verifyRuntime(nativeSessionId, runtimeMode);
         if (selection) {
           const { modelAlias, reasoningEffort: effort } = yield* resolveModel(
@@ -1433,11 +1437,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               updatedAt: ts,
             };
 
-        if (requestedId && opened.state.childSessions?.length) {
-          yield* refreshChildProcesses(
-            opened.state.childSessions.flatMap((child) => asString(child.id) || []),
-          );
-        }
         yield* syncBackground(nativeSessionId, opened.state, true);
         yield* updateSession("ready", null);
         return thread;
@@ -1547,7 +1546,11 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           setOffered(true);
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
-        yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
+        yield* syncModelAndPolicy(
+          turnInput.modelSelection,
+          turnInput.runtimePolicy.runtimeMode,
+          true,
+        );
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
         const hasBrowserTools = mcpSession?.capabilities?.has("preview") === true;

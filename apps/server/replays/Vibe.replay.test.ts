@@ -4,12 +4,14 @@ import { assert, describe, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import { makeFakeVibeHost, makeVibeAdapter } from "@t3tools/provider-vibe/testing";
+import { makeFakeVibeHost, makeVibeAdapter, VibeRpcError } from "@t3tools/provider-vibe/testing";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import {
   findReplayFixture,
   itRunsReplayFixtures,
@@ -80,6 +82,7 @@ function runWithFakeSession(
   input: OrchestratorFixtureInput,
   options: Parameters<typeof makeFakeVibeHost>[0],
   check: (projection: ReturnType<typeof projectionFor>) => void,
+  databaseLayer?: ReplayFixtureCase["databaseLayer"],
 ) {
   const fixture = findReplayFixture("simple")!;
   const driver = fixture.providers.find((p) => p.driver === "vibe")!;
@@ -87,6 +90,7 @@ function runWithFakeSession(
     {
       fixtureName: fixture.name,
       buildInput: () => input,
+      ...(databaseLayer ? { databaseLayer } : {}),
       transformTranscript: (transcript) => ({ ...transcript, entries: [] }),
       driver: {
         ...driver,
@@ -102,6 +106,7 @@ describe("Vibe replay fixtures", () => {
 
   it.effect("keeps the original session after a cold resume with a conflicting tool rule", () => {
     let blocked = false;
+    let refused = false;
     const sentTo: string[] = [];
     return runWithFakeSession(
       {
@@ -119,10 +124,12 @@ describe("Vibe replay fixtures", () => {
         onRequest: ({ method, fake }) => {
           if (method === "session/resume") blocked = true;
           if (method === "config/reload") {
-            blocked = false;
+            // The user removes the rule once T3 has reported it.
+            if (refused) blocked = false;
             return {};
           }
           if (method === "config/effective/read" && blocked) {
+            refused = true;
             return { config: { tools: { bash: { permission: "always" } } } };
           }
           if (method === "turn/start") sentTo.push(fake.sessionId());
@@ -169,7 +176,8 @@ describe("Vibe replay fixtures", () => {
             });
           update("running");
           if (turnId === "vibe-test-turn-1") {
-            update("idle");
+            // Vibe reports a failed child as failed, without going through idle.
+            update("failed");
             update("running");
             result("first");
           }
@@ -186,6 +194,100 @@ describe("Vibe replay fixtures", () => {
             [runs[0]!.id, "failed", "vibe-test-turn-1"],
             [runs[1]!.id, "failed", "vibe-test-turn-2"],
           ],
+        );
+        assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);
+      },
+    ),
+  );
+
+  it.effect("keeps a late child result when saving the reply fails", () =>
+    runWithFakeSession(
+      {
+        steps: [
+          { type: "message", text: "Review" },
+          { type: "await_run_status", targetRunIndex: 1, status: "failed" },
+          { type: "message", text: "Next" },
+        ],
+      },
+      {
+        onTurnStart: ({ fake, turnId }) => {
+          if (turnId !== "vibe-test-turn-1") return fake.emitTextTurn(turnId, "Done");
+          const sessionId = fake.sessionId();
+          const childSession = { id: "child", status: { type: "running" } };
+          fake.emitNotification("session/childSessionUpdated", { sessionId, childSession });
+          fake.emitTextTurn(turnId, "Unsaved reply");
+          fake.emitNotification("history/entryAdded", {
+            sessionId,
+            entry: {
+              id: "result",
+              type: "agent_result",
+              turnId: null,
+              childSessionId: "child",
+              outcome: "completed",
+              output: "Late",
+            },
+          });
+        },
+      },
+      ({ subagents, providerThreads }) => {
+        assert.deepEqual(
+          subagents.map((s) => [s.status, s.result]),
+          [["completed", "Late"]],
+        );
+        assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);
+      },
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            CREATE TRIGGER reject_reply
+            BEFORE INSERT ON orchestration_v2_projection_turn_items
+            WHEN NEW.payload_json LIKE '%Unsaved reply%'
+            BEGIN SELECT RAISE(ABORT, 'disk error'); END
+          `;
+        }),
+      ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ),
+  );
+
+  it.effect("does not bring back a command that ends before Vibe refuses the next prompt", () =>
+    runWithFakeSession(
+      {
+        runtimeMode: "approval-required",
+        steps: [
+          { type: "message", text: "Build" },
+          { type: "message", text: "Refused" },
+          { type: "await_run_status", targetRunIndex: 2, status: "failed" },
+        ],
+      },
+      {
+        autoReply: true,
+        onRequest: ({ method, fake }) => {
+          const prompts = fake.requests.filter((r) => r.method === "turn/start").length;
+          const report = (backgroundProcesses: ReadonlyArray<object>) =>
+            fake.emitNotification("session/snapshot", {
+              sessionId: fake.sessionId(),
+              state: { backgroundProcesses },
+            });
+          if (method === "turn/start") {
+            if (prompts === 2)
+              return new VibeRpcError({ operation: method, detail: "Refused", code: "conflict" });
+            report([{ processId: "job", command: "make", status: "running" }]);
+            fake.emitNotification("runtime/updated", { sessionId: fake.sessionId() });
+          }
+          // T3 rechecks the runtime after loading the second run, before it subscribes to events.
+          if (method === "runtime/read" && prompts === 1) report([]);
+        },
+        // Let the pump store the shorter list before the turn goes on.
+        beforeResponse: (method) =>
+          method === "runtime/read"
+            ? Effect.yieldNow.pipe(Effect.repeat({ times: 100 }), Effect.asVoid)
+            : Effect.void,
+      },
+      ({ runs, providerThreads }) => {
+        assert.deepEqual(
+          runs.map((r) => r.status),
+          ["completed", "failed"],
         );
         assert.deepEqual(providerThreads[0]?.pendingBackgroundTasks, []);
       },

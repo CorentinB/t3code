@@ -69,6 +69,8 @@ export interface FakeVibeHostOptions {
     readonly params: Record<string, unknown>;
     readonly fake: FakeVibeChannelControls;
   }) => unknown | undefined;
+  /** Holds a response back, such as until earlier notifications are handled. */
+  readonly beforeResponse?: (method: string) => Effect.Effect<void>;
 }
 
 export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
@@ -216,6 +218,8 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                         bypassToolPermissions: policy === "auto-approve",
                       },
                     });
+                  case "config/reload":
+                    return Effect.succeed({});
                   case "config/effective/read":
                     return Effect.succeed({ config: { tools: {} } });
                   case "config/read":
@@ -364,7 +368,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                       }),
                     );
                 }
-              }),
+              }).pipe(Effect.tap(() => options.beforeResponse?.(method) ?? Effect.void)),
             respond: () => Effect.void,
             onNotification: (handler) => {
               notificationHandlers.add(handler);

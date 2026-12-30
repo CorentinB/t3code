@@ -16,7 +16,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
-import * as TestClock from "effect/testing/TestClock";
 
 import { makeVibeHost, type VibeHost, VibeRpcError } from "./stdioHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
@@ -112,40 +111,51 @@ describe("VibeAdapter", () => {
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
-  it.effect("checks file grants in Auto-accept edits even when Vibe permits edits by default", () =>
+  it.effect("rechecks edited tool rules before each supervised turn", () =>
     Effect.gen(function* () {
-      for (const [grant, expected] of [
-        ["?*", "Failure"],
-        ["/project/docs/*", "Success"],
+      const safe = {
+        todo: { permission: "always" },
+        read_file: { permission: "always", allowlist: ["/project/docs/*"] },
+        write_file: { permission: "always", allowlist: ["vibe-path:directory:/project/../shared"] },
+        bash: { allowlist: ["git status", "npm *", "[", "/opt/tools/*"] },
+      };
+      let file: Record<string, unknown> = safe;
+      // Vibe reports the rules it loaded, even after an edit it already applies.
+      let loaded = file;
+      const { host, fake } = yield* makeFakeVibeHost({
+        onRequest: ({ method }) => {
+          if (method === "config/reload") loaded = file;
+          if (method === "config/effective/read") return { config: { tools: loaded } };
+        },
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const client = yield* AdapterHarness.open(adapter, {
+        model: "test-model",
+        runtimeMode: "auto-accept-edits",
+      });
+      const thread = yield* client.ensureThread();
+      const prompts = () => fake.requests.filter((r) => r.method === "turn/start").length;
+      yield* thread.turn("safe rules");
+      for (const [tool, rule] of [
+        ["bash", { permission: "always" }],
+        ["read_file", { allowlist: ["*"] }],
+        ["write_file", { permission: "never", allowlist: ["*.*"] }],
+        ["write_file", { allowlist: ["[!z]*"] }],
+        ["write_file", { allowlist: ["C*"] }],
+        ["edit", { allowlist: ["/*/*/*.txt"] }],
+        ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
+        ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
+        ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
       ] as const) {
-        const { host } = yield* makeFakeVibeHost({
-          onRequest: ({ method }) =>
-            method === "config/effective/read"
-              ? {
-                  config: {
-                    tools: {
-                      todo: { permission: "always" },
-                      write_file: { permission: "always", allowlist: [grant] },
-                      bash: { allowlist: ["git status"] },
-                    },
-                  },
-                }
-              : undefined,
-        });
-        const adapter = yield* makeVibeAdapter({
-          instanceId: ProviderInstanceId.make("vibe"),
-          host,
-        });
-        const client = yield* AdapterHarness.open(adapter, {
-          model: "test-model",
-          runtimeMode: "auto-accept-edits",
-        });
-        const opened = yield* Effect.result(client.ensureThread());
-        assert.equal(opened._tag, expected);
-        if (opened._tag === "Failure")
-          assert.include(String(opened.failure.cause), "tools.write_file.allowlist");
+        file = { ...safe, [tool]: rule };
+        const refused = yield* Effect.flip(thread.startTurn("unsafe rule"));
+        assert.include(String(refused.cause), `tools.${tool}.`);
       }
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+      assert.equal(prompts(), 1);
+      file = safe;
+      yield* thread.turn("safe again");
+      assert.equal(prompts(), 2);
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it.effect("reports a hook refusal or a generation limit even when Vibe says completed", () =>
     Effect.gen(function* () {
@@ -1163,37 +1173,6 @@ lines.on("line", line => {
         })),
       ),
   });
-
-  it.effect("resumes the conversation even if an idle child's process list never arrives", () =>
-    Effect.gen(function* () {
-      const { host } = yield* makeFakeVibeHost({
-        onRequest: ({ method, params }) =>
-          method === "session/resume"
-            ? {
-                state: {
-                  session: { id: params.sessionId },
-                  childSessions: [{ id: "old", status: { type: "idle" } }],
-                },
-              }
-            : undefined,
-      });
-      const reading = yield* Deferred.make<void>();
-      const adapter = yield* makeVibeAdapter({
-        instanceId: ProviderInstanceId.make("vibe"),
-        host: stallRequest(host, "session/read", reading),
-      });
-      const first = yield* AdapterHarness.open(adapter, { model: "test-model" });
-      const thread = yield* first.ensureThread();
-      const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
-      const providerThread = thread.currentProviderThread();
-      const resumed = yield* Effect.forkChild(next.session.resumeThread({ providerThread }));
-      yield* Deferred.await(reading);
-      yield* TestClock.adjust("3 seconds");
-      const result = resumed.pollUnsafe();
-      assert(result && Exit.isSuccess(result));
-      assert.deepEqual(result.value.nativeThreadRef, providerThread.nativeThreadRef);
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
-  );
 
   it.effect("interrupts a turn even while Vibe is processing a steer", () =>
     Effect.gen(function* () {

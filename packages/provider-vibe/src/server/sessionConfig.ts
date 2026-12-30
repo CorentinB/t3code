@@ -49,6 +49,8 @@ const decodeModelWrite = Schema.decodeUnknownEffect(
 );
 export type VibeModelConfig = typeof activeModelConfig.Type;
 
+const fileTools = new Set(["read_file", "grep", "write_file", "edit"]);
+const shellTools = new Set(["bash", "git_bash", "powershell"]);
 const allowedByDefault = new Set([
   "read_file",
   "grep",
@@ -59,11 +61,22 @@ const allowedByDefault = new Set([
   "ask_user_question",
 ]);
 
-function grantsAllPaths(rule: string) {
-  return (
-    (rule.includes("*") && /^[*?/\\]+$/.test(rule)) ||
-    /^vibe-path(?:-read)?:directory(?:_recursive)?:(?:[A-Za-z]:)?[/\\]+$/.test(rule)
-  );
+/**
+ * A rule must start with something literal: a command, or a path's first directory.
+ * Vibe matches relative file globs against absolute paths, so "*.md" covers the whole disk.
+ */
+function isBounded(rule: string, matchesFiles: boolean) {
+  // Outside file tools, "[" can be the shell's own command.
+  if (!/^(?:vibe-path|[A-Za-z]:|[/\\])/.test(rule))
+    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^[*?]/).test(rule);
+  const path = rule.replace(/^vibe-path(?:-read)?:[a-z_]+:/, "").replace(/^[A-Za-z]:/, "");
+  const segments: string[] = [];
+  // Vibe resolves ".." before matching.
+  for (const segment of path.split(/[/\\]+/)) {
+    if (segment === "..") segments.pop();
+    else if (segment && segment !== ".") segments.push(segment);
+  }
+  return segments[0] !== undefined && !/[*?[]/.test(segments[0]);
 }
 
 export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: ProviderInstanceId) {
@@ -162,26 +175,31 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       );
       // Vibe keys MCP tools by their configured names, including server aliases.
       for (const [name, tool] of Object.entries(config.tools)) {
-        if (allowedByDefault.has(name)) continue;
-        const editsFiles = name === "write_file" || name === "edit";
         const { permission } = tool;
+        const allowed =
+          allowedByDefault.has(name) ||
+          (mode === "auto-accept-edits" && (name === "write_file" || name === "edit"));
         if (
           permission !== undefined &&
           permission !== "ask" &&
           permission !== "never" &&
-          !(editsFiles && mode === "auto-accept-edits" && permission === "always")
+          !(allowed && permission === "always")
         )
           return yield* protocolError(
             `Cannot safely use ${mode}. Check tools.${name}.permission in Vibe.`,
           );
-        // Vibe matches file grants before "never" and workspace checks. Web fetch uses literal origins.
-        if (!editsFiles && (permission === "never" || name === "web_fetch")) continue;
+        // Web fetch rules are literal origins. Vibe applies path grants before "never",
+        // the project boundary and its check for sensitive files.
+        const matchesFiles = fileTools.has(name);
+        if (
+          name === "web_fetch" ||
+          (permission === "never" && !matchesFiles && !shellTools.has(name))
+        )
+          continue;
         for (const field of ["allowlist", "allowlist_extra"] as const) {
           if (
             tool[field]?.some(
-              (rule) =>
-                typeof rule === "string" &&
-                (editsFiles ? grantsAllPaths(rule.trim()) : /^\*+$/.test(rule.trim())),
+              (rule) => typeof rule === "string" && !isBounded(rule.trim(), matchesFiles),
             )
           )
             return yield* protocolError(

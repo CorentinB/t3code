@@ -18,7 +18,12 @@ Existing Vibe threads configured through [ACP](./providers-acp.md) keep using AC
 
 **Auto-accept edits** uses `accept-edits`. **Auto** is available when the server offers `smart-approve`. **Full access** uses `auto-approve`.
 
-Outside **Full access**, T3 Code checks the active policy and rejects conflicting `always` permissions on tools such as shell commands, web fetches and MCP tools. It also checks for broad file grants such as `allowlist = ["**/*"]`, even with **Auto-accept edits**. If a check fails, remove the conflicting setting in Vibe and retry the message. T3 Code reloads the settings on retry.
+Outside **Full access**, T3 Code reloads your Vibe settings before each message and stops if they would skip approvals:
+
+- `permission = "always"` on tools such as shell commands, web fetches and MCP tools.
+- `allowlist` or `allowlist_extra` rules that are not tied to a folder or command, such as `*`, `*.md` or `/*`. Use a full path such as `/home/me/project/docs/*` instead.
+
+Remove the setting named in the error and send the message again. Vibe applies edits to its settings immediately, so a change you make while the agent is working takes effect before T3 Code can check it.
 
 Use **Edit from here** to rewind the conversation. You can only rewind turns after the most recent successful compaction. Stop background work first or wait for it to finish. **Stop** on the background activity ends the thread's running commands and subagents. Where available, **Revert files too** also restores the T3 Code checkpoint.
 
