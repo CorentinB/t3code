@@ -43,6 +43,12 @@ export const protocolError = (detail: string, cause?: unknown) =>
     ...(cause === undefined ? {} : { cause }),
   });
 
+/** Wraps only a reply T3 cannot read. A failed call already says what the user can fix. */
+export const decodeReply =
+  <A, E>(decode: (raw: unknown) => Effect.Effect<A, E>, detail: string) =>
+  (raw: unknown) =>
+    decode(raw).pipe(Effect.mapError((cause) => protocolError(detail, cause)));
+
 const userProblems = {
   invalid_config: "Vibe cannot load its settings. Check your Vibe config.toml files",
   reload_failed: "Vibe could not reload its settings. If you edited a config.toml file, check it",
@@ -53,7 +59,7 @@ const userProblems = {
   signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
   key_conflict: "Vibe is signed in, but an API key is also set. Remove the key or sign out",
   outdated: "A newer Vibe version saved this conversation. Update Vibe",
-  model: "Vibe did not accept this model or thinking level. Try again or choose another one",
+  model: "Vibe did not accept this model or thinking level. Check it or choose another one",
   thinking_level: "This Vibe model does not offer the selected thinking level. Choose another one",
   agent_profile:
     "Vibe kept a different model or thinking level. Check your active Vibe agent profile",
@@ -81,7 +87,7 @@ export const userError = (
 };
 
 const modelRefusal =
-  /^(?:Unknown model: |Model '|This configuration (?:runs|fixes) |The configuration rejected the model choice)/;
+  /^(?:Unknown model: |This configuration (?:runs|fixes) |The configuration rejected the model choice)/;
 
 /** Names what the user can fix. Vibe's own text stays in the cause. */
 export function describeRpcError(
@@ -93,7 +99,7 @@ export function describeRpcError(
   if (cause.code === "unauthorized") return userError("signed_out", { cause });
   if (asString(data?.harnessCode)?.startsWith("store_requires_newer_"))
     return userError("outdated", { cause });
-  if (data?.kind === "configuration")
+  if (data?.kind === "configuration" || data?.agentSocketOutcome === "config_error")
     return userError(asString(data.env_key) ? "key_conflict" : "invalid_config", { cause });
   if (cause.code === "invalid_params") {
     // When a session opens, only the text tells which choice Vibe refused.
@@ -214,8 +220,7 @@ export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
   const state =
     restart?.state ??
     (yield* rpc("session/read", { sessionId, history: { limit: 500 }, turns: null }).pipe(
-      Effect.flatMap(decodeSessionOpen),
-      Effect.mapError((cause) => protocolError("Could not read Vibe session history", cause)),
+      Effect.flatMap(decodeReply(decodeSessionOpen, "Could not read Vibe session history")),
     )).state;
   if (state.session.id !== sessionId) return yield* protocolError("Unexpected Vibe session");
   if (!state.history && !restart) return yield* protocolError("Missing Vibe session history");
@@ -234,10 +239,7 @@ export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
     const page = yield* rpc("session/history/list", {
       sessionId,
       page: { limit: 500, direction: "backward", cursor },
-    }).pipe(
-      Effect.flatMap(decodeHistoryPage),
-      Effect.mapError((cause) => protocolError("Could not read older Vibe history", cause)),
-    );
+    }).pipe(Effect.flatMap(decodeReply(decodeHistoryPage, "Could not read older Vibe history")));
     pages.push(page.items);
     cursor = page.nextCursor;
   }
@@ -298,10 +300,7 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
     inplace: true,
     restoreFiles: false,
     stopBackgroundProcesses: false,
-  }).pipe(
-    Effect.flatMap(decodeSessionOpen),
-    Effect.mapError((cause) => protocolError("Could not rewind the Vibe session", cause)),
-  );
+  }).pipe(Effect.flatMap(decodeReply(decodeSessionOpen, "Could not rewind the Vibe session")));
   if (state.session.id !== sessionId || state.history?.some((e) => e.id === entryId))
     return yield* protocolError("Vibe did not confirm the requested rewind");
   return history.slice(0, dropIndex);

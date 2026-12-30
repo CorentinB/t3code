@@ -120,11 +120,6 @@ describe("VibeAdapter", () => {
               config: { tools: { edit: { allowlist_extra: ["vibe-path:directory_recursive:/"] } } },
             },
           ],
-          ["config/effective/read", { config: { tools: { bash: { allowlist: ["*"] } } } }],
-          [
-            "config/effective/read",
-            { config: { tools: { powershell: { allowlist_extra: ["*"] } } } },
-          ],
           ["config/effective/read", { config: { tools: { web_fetch: { permission: "always" } } } }],
           [
             "config/effective/read",
@@ -159,15 +154,8 @@ describe("VibeAdapter", () => {
         write_file: { permission: "always", allowlist: ["vibe-path:directory_recursive:/a/../b"] },
         bash: {
           allowlist: ["git status", "npm *", "[", "/opt/tools/*"],
-          // What Vibe saves when the user always allows "ls /" and shell tests.
-          allowlist_extra: [
-            "vibe-path:exact:/",
-            "[ -f a ]",
-            "[ -f [a-z]* ]",
-            '[[ "$X" =~ ^[a-z]*$ ]]',
-            "[ -f a ] && [ -f b* ]",
-            "[regex]::Match($s, 'a?')",
-          ],
+          // What Vibe saves when the user always allows "ls /" and a shell test.
+          allowlist_extra: ["vibe-path:exact:/", '[[ "$X" =~ ^[a-z]*$ ]]'],
         },
       };
       let file: Record<string, unknown> = safe;
@@ -205,9 +193,6 @@ describe("VibeAdapter", () => {
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
-        ["bash", { allowlist: ["[ -~ ]*"] }],
-        ["bash", { allowlist: ["[a-z][a-z] *"] }],
-        ["bash", { allowlist: ["[r]m *"] }],
         ["task", { allowlist: ["[!0]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
@@ -258,6 +243,8 @@ describe("VibeAdapter", () => {
         const { terminal } = yield* thread.turn("hello");
         assert.equal(terminal.status, "failed");
         assert.include(terminal.failure?.message ?? "", expected);
+        // T3 drops the failure's class, and its usage limit, when these differ.
+        assert.equal(client.session.providerSession.lastError, terminal.failure?.message);
       }
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -1026,6 +1013,9 @@ describe("VibeAdapter", () => {
             if (method === "config/read")
               return {
                 config: {
+                  activeModel: params.sessionId
+                    ? { name: "test", alias: "custom" }
+                    : { name: "default", alias: "default" },
                   models: downloaded
                     ? [{ name: "test", alias: "custom", thinkingLevels: ["high"] }]
                     : [{ name: "default", alias: "default", thinkingLevels: ["low"] }],
@@ -1035,7 +1025,10 @@ describe("VibeAdapter", () => {
         });
         const adapter = yield* makeVibeAdapter({ instanceId, host });
         const client = yield* AdapterHarness.open(adapter, { modelSelection });
-        yield* (yield* client.ensureThread()).turn("late catalog");
+        const thread = yield* client.ensureThread();
+        yield* thread.turn("late catalog");
+        yield* thread.applyModel({ instanceId, model: "default" });
+        assert.equal(client.session.providerSession.model, "default");
       }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
@@ -1055,6 +1048,7 @@ describe("VibeAdapter", () => {
       for (const [error, message] of [
         [{ code: "conflict", data: { harnessCode: "session_busy" } }, "open elsewhere"],
         [{ code: "invalid_params", data: { kind: "configuration" } }, "config.toml"],
+        [{ code: "internal_error", data: { agentSocketOutcome: "config_error" } }, "config.toml"],
         [{ code: "invalid_params", data: { kind: "configuration", env_key: "K" } }, "API key"],
         [{ code: "invalid_params", detail: "Approval policy 'ask' is unavailable" }, "access mode"],
         [{ code: "conflict", data: { harnessCode: "store_requires_newer_writer" } }, "Update Vibe"],

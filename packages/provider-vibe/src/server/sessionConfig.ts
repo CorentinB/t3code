@@ -5,7 +5,13 @@ import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
-import { isVibeUserError, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
+import {
+  decodeReply,
+  isVibeUserError,
+  protocolError,
+  userError,
+  type RpcCaller,
+} from "./sessionOperations.ts";
 
 const activeModelConfig = Schema.Struct({
   activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
@@ -62,21 +68,16 @@ const allowedByDefault = new Set([
 ]);
 
 /**
- * A rule must start with something literal: a command, or a path's first directory.
+ * A rule must start with something literal: a name, or a path's first directory.
  * Vibe matches relative file globs against absolute paths, so "*.md" covers the whole disk.
  */
-function isBounded(rule: string, matchesFiles: boolean) {
+function isBounded(rule: string, isShell: boolean) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
-  if (scope === "exact") return true;
-  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) {
-    if (matchesFiles) return !/^[A-Za-z]?[*?[]/.test(rule);
-    if (/^[*?]/.test(rule)) return false;
-    // Vibe saves an approved shell test as is, then reads "[...]" as one character.
-    // What follows must still name something, like the closing "]" of "[[ $f == [a-z]* ]]".
-    const glob = rule.replace(/\[!?\]?[^\]]*\]/g, "?");
-    return !glob.startsWith("?") || /^\?(?:[^*?]*$|.*\]|\s+[^\s*?]|[^\s\w*?])/s.test(glob);
-  }
+  // Vibe compares other shell rules with the exact text of a command. Their wildcards only
+  // match lines that run no program, such as "unset".
+  if (scope === "exact" || (isShell && !grant)) return true;
+  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) return !/^[A-Za-z]?[*?[]/.test(rule);
   const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.
@@ -105,16 +106,14 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     aliases = undefined;
   });
   const readCatalog = Effect.fnUntraced(function* (sessionId?: string) {
-    const raw = yield* rpc("config/read", sessionId ? { sessionId } : { cwd });
-    const { config } = yield* decodeConfig(raw).pipe(
-      Effect.mapError((cause) => protocolError("Cannot verify Vibe model settings", cause)),
+    const { config } = yield* rpc("config/read", sessionId ? { sessionId } : { cwd }).pipe(
+      Effect.flatMap(decodeReply(decodeConfig, "Cannot verify Vibe model settings")),
     );
     return (catalog = config);
   });
   const readEffectiveConfig = Effect.fnUntraced(function* (sessionId: string) {
-    const raw = yield* rpc("config/effective/read", { sessionId });
-    const { config } = yield* decodeEffectiveConfig(raw).pipe(
-      Effect.mapError((cause) => protocolError("Cannot verify Vibe tool settings", cause)),
+    const { config } = yield* rpc("config/effective/read", { sessionId }).pipe(
+      Effect.flatMap(decodeReply(decodeEffectiveConfig, "Cannot verify Vibe tool settings")),
     );
     aliases = { sessionId, values: config.catalog_model_aliases ?? {} };
     return config;
@@ -137,7 +136,8 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     if (!useDefault && !reasoningEffort && (!sessionId || modelAlias === currentModel))
       return { modelAlias, reasoningEffort };
 
-    catalog ??= yield* readCatalog();
+    // Once read from a session, the catalog's active model is the session's, not the default.
+    if (!catalog || useDefault) catalog = yield* readCatalog();
     if (useDefault)
       modelAlias =
         catalog.activeModel?.alias || catalog.defaultModelAlias || catalog.models?.[0]?.alias;
@@ -147,8 +147,8 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     const followAlias = () => {
       if (aliases?.sessionId !== sessionId) return;
       const requested = modelAlias ?? "";
-      const matches = Object.entries(aliases?.values ?? {}).filter(([, names]) =>
-        names.includes(requested),
+      const matches = Object.entries(aliases?.values ?? {}).filter(
+        ([alias, names]) => names.includes(requested) && findModel(alias),
       );
       if (matches.length === 1) modelAlias = matches[0]![0];
     };
@@ -172,9 +172,8 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
   });
 
   const readRuntime = Effect.fnUntraced(function* (sessionId: string, mode: RuntimeMode) {
-    const raw = yield* rpc("runtime/read", { sessionId });
-    const { runtime } = yield* decodeRuntime(raw).pipe(
-      Effect.mapError((cause) => protocolError("Cannot verify Vibe runtime settings", cause)),
+    const { runtime } = yield* rpc("runtime/read", { sessionId }).pipe(
+      Effect.flatMap(decodeReply(decodeRuntime, "Cannot verify Vibe runtime settings")),
     );
     const expected = vibeApprovalPolicyForRuntimeMode(mode);
     if (
@@ -214,7 +213,7 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
         for (const field of ["allowlist", "allowlist_extra"] as const) {
           if (
             tool[field]?.some(
-              (rule) => typeof rule === "string" && !isBounded(rule.trim(), matchesFiles),
+              (rule) => typeof rule === "string" && !isBounded(rule.trim(), shellTools.has(name)),
             )
           )
             return yield* userError("unsafe_setting", { setting: `${label}.${field}` });
@@ -234,13 +233,7 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       ...(modelAlias ? { modelAlias } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       sessionOnly: true,
-    }).pipe(
-      Effect.flatMap((raw) =>
-        decodeModelWrite(raw).pipe(
-          Effect.mapError((cause) => protocolError("Cannot confirm Vibe model change", cause)),
-        ),
-      ),
-    );
+    }).pipe(Effect.flatMap(decodeReply(decodeModelWrite, "Cannot confirm Vibe model change")));
     if (result.rejected || result.failures?.length) {
       return yield* userError("model", { cause: result.reason || result.failures?.join("; ") });
     }

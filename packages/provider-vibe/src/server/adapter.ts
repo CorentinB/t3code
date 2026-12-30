@@ -762,24 +762,28 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
         });
+        const failure =
+          status === "failed"
+            ? makeProviderFailure({
+                class:
+                  disposition === "broken"
+                    ? "transport_error"
+                    : usageLimited
+                      ? "usage_limit"
+                      : "provider_error",
+                message: detail ?? "Mistral Vibe turn failed.",
+                quotedFrom: detail && vibeQuoteSource(detail),
+              })
+            : null;
+        // T3 ignores the failure's class when the session shows another message.
         yield* updateSession(
           disposition === "broken" ? "error" : pendingCallbacks.size ? "waiting" : "ready",
-          detail ?? null,
+          failure?.message ?? detail ?? null,
         );
         const childTurnsContinue = disposition === "reusable" && liveChildren.size > 0;
         active = undefined;
 
-        if (status === "failed") {
-          const failure = makeProviderFailure({
-            class:
-              disposition === "broken"
-                ? "transport_error"
-                : usageLimited
-                  ? "usage_limit"
-                  : "provider_error",
-            message: detail ?? "Mistral Vibe turn failed.",
-            quotedFrom: detail && vibeQuoteSource(detail),
-          });
+        if (failure) {
           yield* emit({
             type: "turn.terminal",
             driver: VIBE_DRIVER_KIND,
@@ -792,7 +796,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             ...(childTurnsContinue ? { childTurnsContinue: true } : {}),
             threadDisposition: disposition,
           });
-        } else {
+        } else if (status !== "failed") {
           yield* emit({
             type: "turn.terminal",
             driver: VIBE_DRIVER_KIND,
@@ -1527,7 +1531,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               firstRunOrdinal: thread.firstRunOrdinal ?? turnInput.runOrdinal,
               lastRunOrdinal: turnInput.runOrdinal,
             });
-            yield* updateSession("running");
+            yield* updateSession("running", null);
             if (recovered) {
               for (const entry of entries.values()) yield* publishEntry(turn, entry);
             }

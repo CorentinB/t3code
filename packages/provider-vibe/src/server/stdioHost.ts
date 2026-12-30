@@ -391,6 +391,18 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         Effect.forkIn(scope),
       );
 
+      const stopAfterExit = Effect.gen(function* () {
+        const exitCode = yield* Deferred.await(exitDeferred).pipe(
+          Effect.timeoutOption(Duration.millis(250)),
+          Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          Effect.map(Option.getOrUndefined),
+        );
+        if (failure) return;
+        const reason = exitError(exitCode, stderrLines.join("\n"));
+        yield* Effect.logWarning("Mistral Vibe server stopped", reason);
+        yield* stop(reason);
+      });
+
       yield* Effect.gen(function* () {
         const frame = makeJsonlFramer(MAX_FRAME_CHARS);
         const consume = Effect.fnUntraced(function* (chunk: string) {
@@ -405,23 +417,14 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         Effect.matchCauseEffect({
           onFailure: (cause) =>
             stop(new Error("Could not read from the Mistral Vibe server", { cause })),
-          onSuccess: Effect.fnUntraced(function* () {
-            const exitCode = yield* Deferred.await(exitDeferred).pipe(
-              Effect.timeoutOption(Duration.millis(250)),
-              Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-              Effect.map((opt) => (Option.isSome(opt) ? opt.value : undefined)),
-            );
-            const reason = exitError(exitCode, stderrLines.join("\n"));
-            yield* Effect.logWarning("Mistral Vibe server stopped", reason);
-            yield* stop(reason);
-          }),
+          onSuccess: () => stopAfterExit,
         }),
         Effect.forkIn(scope),
       );
 
       yield* Stream.fromQueue(outgoing).pipe(
         Stream.run(child.stdin),
-        Effect.catchCause(() => stop(new Error("vibe-app-server stdin closed"))),
+        Effect.catchCause(() => stopAfterExit),
         Effect.forkIn(scope),
       );
 
