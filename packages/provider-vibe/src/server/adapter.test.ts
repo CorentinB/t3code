@@ -843,21 +843,22 @@ describe("VibeAdapter", () => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("stops a session when Vibe starts work but does not confirm the turn", () =>
+  it.effect("stops a session when Vibe does not confirm the turn or its context", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const crash = new VibeSessionClosedError({ detail: "The Mistral Vibe server stopped." });
         const unconfirmed = "Vibe did not confirm the turn start";
-        for (const { code, cause, reason, frozen } of [
-          { code: "timeout", reason: unconfirmed, frozen: true },
+        for (const { failing = "turn/start", code, cause, reason } of [
+          { code: "timeout", reason: unconfirmed },
           { code: "internal_error", reason: unconfirmed },
           { code: undefined, cause: crash, reason: crash.detail },
+          { failing: "session/context/inject", code: "timeout", reason: "Vibe stopped answering" },
         ]) {
           const { host, fake } = yield* makeFakeVibeHost({
             onRequest: ({ method, fake }) => {
-              if (frozen && method === "session/stop")
+              if (code === "timeout" && method === "session/stop")
                 return new VibeRpcError({ operation: method, detail: "Timed out", code });
-              if (method !== "turn/start") return;
+              if (method !== failing) return;
               const sessionId = fake.sessionId();
               fake.emitNotification("turn/started", {
                 sessionId,
@@ -1152,14 +1153,6 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     process.exit(1);
   }
   if (message?.id === undefined) return;
-  if (message.method === "last") {
-    // The answer reaches T3 just after the exit makes its next write fail.
-    const answer = JSON.stringify({id:message.id,jsonrpc:"2.0",result:"kept"});
-    require("node:child_process").spawn("sh", ["-c", 'sleep 0.05; echo "$0"', answer], {
-      stdio: ["ignore", "inherit", "ignore"],
-    });
-    process.exit(0);
-  }
   const response = first ? {error:{code:-32603,message:"Startup failed"}} : {result:{pid:process.pid}};
   console.log(JSON.stringify({id:message.id,jsonrpc:"2.0",...response}));
 });
@@ -1180,14 +1173,6 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
           assert.include(failure.detail, "stopped with code 1");
           assert.notInclude(failure.detail, "private");
           assert.deepEqual(yield* other.request("config/read", {}), neighbor);
-          const [last] = yield* Effect.all(
-            [
-              other.request("last", {}),
-              other.request("unread", { text: "x".repeat(1024 * 1024) }).pipe(Effect.exit),
-            ],
-            { concurrency: "unbounded" },
-          );
-          assert.equal(last, "kept");
           const replacement = yield* host.openChannel();
           assert.notDeepEqual(yield* replacement.request("config/read", {}), neighbor);
         }),

@@ -781,7 +781,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
                   ? "usage_limit"
                   : "provider_error",
             message: detail ?? "Mistral Vibe turn failed.",
-            quotedFrom: disposition === "reusable" ? detail && vibeQuoteSource(detail) : undefined,
+            quotedFrom: detail && vibeQuoteSource(detail),
           });
           yield* emit({
             type: "turn.terminal",
@@ -1481,6 +1481,19 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         return thread;
       });
 
+      // Left open, a Vibe that stopped answering would fail every later message too.
+      // Only the wait for the model catalog can be this slow in normal use.
+      const abandonUnresponsive = <A, E extends { readonly cause?: unknown }, R>(
+        request: Effect.Effect<A, E, R>,
+      ) =>
+        Effect.tapError(request, ({ cause }) =>
+          isVibeRpcError(cause) &&
+          cause.code === "timeout" &&
+          cause.operation !== "session/ready/wait"
+            ? abandonSession("Vibe stopped answering")
+            : Effect.void,
+        );
+
       const ensureOpen = (...args: Parameters<typeof loadThread>) =>
         Effect.acquireUseRelease(
           holdEvents,
@@ -1801,6 +1814,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           options.getContextWindow?.(selection.model) ?? knownContextWindow,
         ensureThread: (args) =>
           ensureOpen(args).pipe(
+            abandonUnresponsive,
             changeThread,
             Effect.mapError(
               (cause) =>
@@ -1821,6 +1835,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             },
             args,
           ).pipe(
+            abandonUnresponsive,
             changeThread,
             Effect.mapError((cause) => {
               const error = cause.cause;
@@ -1880,6 +1895,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             return startTurnInternal(args, (value) => {
               offered = value;
             }).pipe(
+              abandonUnresponsive,
               changeThread,
               Effect.mapError(
                 (cause) =>
@@ -2216,6 +2232,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           },
           (effect, args) =>
             effect.pipe(
+              abandonUnresponsive,
               changeThread,
               Effect.mapError(
                 (cause) =>

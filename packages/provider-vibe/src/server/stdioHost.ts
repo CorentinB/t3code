@@ -271,7 +271,13 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       const close = Scope.close(scope, Exit.void);
       yield* Scope.addFinalizer(
         scope,
-        Effect.sync(() => fail(new VibeSessionClosedError({ detail: "Vibe channel closed" }))),
+        Effect.sync(() =>
+          fail(
+            new VibeSessionClosedError({
+              detail: "T3 Code closed the Mistral Vibe session. Send the message again.",
+            }),
+          ),
+        ),
       );
       const stop = (reason: VibeSessionClosedError) =>
         Effect.sync(() => fail(reason)).pipe(Effect.andThen(close));

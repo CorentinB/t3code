@@ -1,17 +1,12 @@
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
-import {
-  decodeReply,
-  isVibeUserError,
-  protocolError,
-  userError,
-  type RpcCaller,
-} from "./sessionOperations.ts";
+import { decodeReply, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
 
 const activeModelConfig = Schema.Struct({
   activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
@@ -105,7 +100,7 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     // Vibe can spend 30 seconds on its remote connectors before it answers.
     yield* rpc("config/reload", { sessionId }, 60_000).pipe(
       Effect.mapError((cause) =>
-        isVibeUserError(cause.cause) ? cause : userError("reload_failed", { cause }),
+        knownProviderFailureMessage(cause) ? cause : userError("reload_failed", { cause }),
       ),
     );
     catalog = undefined;
