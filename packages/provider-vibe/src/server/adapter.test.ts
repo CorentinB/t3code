@@ -1861,8 +1861,19 @@ lines.on("line", line => {
           },
         });
         const instanceId = ProviderInstanceId.make("vibe-native");
+        const threadId = ThreadId.make("model-change");
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          threadId,
+          providerSessionId: "model-change",
+          providerInstanceId: instanceId,
+          environmentId: EnvironmentId.make("test"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer synthetic",
+          browserToolsAvailable: true,
+        });
         const adapter = yield* makeVibeAdapter({ instanceId, host });
         const client = yield* AdapterHarness.open(adapter, {
+          threadId,
           model: "test-model",
           cwd: "/tmp/vibe-project",
         });
@@ -1885,10 +1896,13 @@ lines.on("line", line => {
         yield* thread.turn("new model", { modelSelection: { instanceId, model: "old-name" } });
         assert.isFalse(fake.requests.some((r) => r.params.modelCatalog));
         const integrations = fake.requests.findIndex((r) => r.params.integrations);
-        const firstTurn = fake.requests.findIndex((r) => r.method === "turn/start");
-        assert.isTrue(integrations >= 0 && integrations < firstTurn);
+        const firstInput = fake.requests.findIndex((r) => r.method === "session/context/inject");
+        assert.isTrue(integrations >= 0 && integrations < firstInput);
         assert.lengthOf(injections(), 2);
-        assert.include(JSON.stringify(injections()[1]?.params.input), "other-model");
+        const [first, second] = injections().map((r) => JSON.stringify(r.params.input));
+        assert.include(first, "## T3 Code orchestration");
+        assert.include(second, "other-model");
+        assert.notInclude(second, "## T3 Code orchestration");
         const selectEffort = (value: string) =>
           thread.applyModel({
             instanceId,

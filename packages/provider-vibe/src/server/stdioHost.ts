@@ -1,6 +1,5 @@
 import { makeJsonlFramer, type OversizedRecord } from "./jsonlFramer.ts";
 import { providerProcessExitGuidance } from "@t3tools/provider-core/server/failure";
-import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
   AgentScope,
   createScopeStopper,
@@ -34,8 +33,6 @@ import {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 25_000;
-const TERMINATION_GRACE = Duration.seconds(3);
-const TERMINATION_POLL_INTERVAL = Duration.millis(25);
 const MAX_STDERR_TAIL = 40;
 // Leave room for an 80 MiB turn of base64-encoded images plus the RPC envelope.
 const MAX_FRAME_CHARS = 128 * 1024 * 1024;
@@ -144,41 +141,6 @@ function exitError(code: number | undefined, stderr: string) {
   });
 }
 
-const terminateProcessGroup = Effect.fn("VibeHost.terminateProcessGroup")(function* (
-  pid: number,
-  platform: NodeJS.Platform,
-  hasExited: () => boolean,
-) {
-  const sendSignal = (signal: NodeJS.Signals): boolean => {
-    try {
-      if (platform === "win32") process.kill(pid, signal);
-      else signalProcessGroup(pid, signal);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const groupGone = (): boolean => {
-    if (hasExited()) return true;
-    try {
-      if (platform === "win32") process.kill(pid, 0);
-      else signalProcessGroup(pid, 0);
-      return false;
-    } catch (cause) {
-      return (cause as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
-    }
-  };
-  if (hasExited()) return;
-  if (!sendSignal("SIGTERM")) return;
-  yield* Effect.sleep(TERMINATION_POLL_INTERVAL).pipe(
-    Effect.repeat({ until: groupGone }),
-    Effect.timeoutOption(TERMINATION_GRACE),
-    Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-  );
-  if (hasExited()) return;
-  sendSignal("SIGKILL");
-});
-
 // A private stdio server releases the session lock even after an unacknowledged Stop.
 export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHostOptions) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -218,6 +180,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
             extendEnv: false,
             shell: resolved.shell,
             detached: platform !== "win32",
+            forceKillAfter: "3 seconds",
             stdin: { stream: "pipe", endOnDone: false },
           }),
         )
@@ -237,17 +200,8 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       if (launch.unit !== undefined) {
         yield* agentScope.hold(launch.unit, Number(child.pid));
       }
-      let childExited = false;
       const exitDeferred = yield* Deferred.make<number | undefined>();
       const outgoing = yield* Queue.unbounded<Uint8Array, VibeRpcError>();
-
-      yield* Scope.addFinalizer(
-        scope,
-        terminateProcessGroup(Number(child.pid), platform, () => childExited).pipe(
-          Effect.ignore,
-          Effect.uninterruptible,
-        ),
-      );
 
       let nextRequestId = 1;
       const pending = new Map<number, PendingRpc>();
@@ -388,17 +342,13 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
 
       yield* child.exitCode.pipe(
         Effect.matchEffect({
-          onFailure: (error) => {
-            childExited = true;
-            // Report the signal before the exit closes the channel, whose teardown would hide it.
-            return stopper
+          // Report the signal before the exit closes the channel, whose teardown would hide it.
+          onFailure: (error) =>
+            stopper
               .stop(exitSignalFromCause(error) === "SIGKILL")
-              .pipe(Effect.andThen(Deferred.succeed(exitDeferred, undefined)));
-          },
-          onSuccess: (code) => {
-            childExited = true;
-            return Deferred.succeed(exitDeferred, Number(code));
-          },
+              .pipe(Effect.andThen(Deferred.succeed(exitDeferred, undefined))),
+          onSuccess: (code) =>
+            Deferred.succeed(exitDeferred, Number(code)).pipe(Effect.andThen(stopper.stop())),
         }),
         Effect.forkIn(scope),
       );

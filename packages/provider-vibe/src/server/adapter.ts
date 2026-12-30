@@ -1376,6 +1376,15 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               return yield* userError("agent_profile");
           }
           if (deferred) yield* syncModelAndPolicy(args.modelSelection, undefined);
+          // Vibe drops, for the whole session, MCP tools it finds while the first input creates its
+          // agent. Without an answer in time, the message still goes out.
+          yield* channel
+            .request(
+              "session/ready/wait",
+              { sessionId: opened.state.session.id, integrations: true },
+              5_000,
+            )
+            .pipe(Effect.ignore);
         }).pipe(
           Effect.onError((cause) =>
             abandonSession("Could not verify Vibe runtime settings", cause),
@@ -1609,11 +1618,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
         yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
-        // Vibe can load MCP tools before a turn without offering them to the model. This makes it
-        // hand them over. A slow server only delays the message, then its tools come with a later one.
-        yield* channel
-          .request("session/ready/wait", { sessionId: nativeSessionId!, integrations: true }, 5_000)
-          .pipe(Effect.ignore);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
         // Compared one by one, so a model change does not repeat the long tool guidance.
