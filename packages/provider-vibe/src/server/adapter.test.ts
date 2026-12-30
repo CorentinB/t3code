@@ -1895,9 +1895,13 @@ lines.on("line", line => {
         });
         yield* thread.turn("new model", { modelSelection: { instanceId, model: "old-name" } });
         assert.isFalse(fake.requests.some((r) => r.params.modelCatalog));
+        assert.lengthOf(
+          fake.requests.filter((r) => r.params.integrations),
+          1,
+        );
         const integrations = fake.requests.findIndex((r) => r.params.integrations);
         const firstInput = fake.requests.findIndex((r) => r.method === "session/context/inject");
-        assert.isTrue(integrations >= 0 && integrations < firstInput);
+        assert.isBelow(integrations, firstInput);
         assert.lengthOf(injections(), 2);
         const [first, second] = injections().map((r) => JSON.stringify(r.params.input));
         assert.include(first, "## T3 Code orchestration");

@@ -1376,15 +1376,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               return yield* userError("agent_profile");
           }
           if (deferred) yield* syncModelAndPolicy(args.modelSelection, undefined);
-          // Vibe drops, for the whole session, MCP tools it finds while the first input creates its
-          // agent. Without an answer in time, the message still goes out.
-          yield* channel
-            .request(
-              "session/ready/wait",
-              { sessionId: opened.state.session.id, integrations: true },
-              5_000,
-            )
-            .pipe(Effect.ignore);
         }).pipe(
           Effect.onError((cause) =>
             abandonSession("Could not verify Vibe runtime settings", cause),
@@ -1465,6 +1456,19 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         if (requestedId && !restartLoad && !resume) {
           yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy.runtimeMode);
         }
+        // Vibe drops, for the whole session, MCP tools it finds while the first input creates its
+        // agent. Without an answer in time, the message still goes out.
+        if (!requestedId)
+          yield* rpc(
+            "session/ready/wait",
+            { sessionId: nativeSessionId, integrations: true },
+            5_000,
+          ).pipe(
+            Effect.catchIf(
+              ({ cause }) => isVibeTimeout(cause),
+              () => Effect.void,
+            ),
+          );
 
         const ts = yield* DateTime.now;
         thread = existing

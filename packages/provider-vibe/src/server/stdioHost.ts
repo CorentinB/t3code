@@ -6,7 +6,6 @@ import {
   exitSignalFromCause,
   trackAgentProcess,
 } from "@t3tools/shared/AgentScope";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -144,7 +143,6 @@ function exitError(code: number | undefined, stderr: string) {
 // A private stdio server releases the session lock even after an unacknowledged Stop.
 export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHostOptions) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const platform = yield* HostProcess.Platform;
   const agentScope = yield* AgentScope;
   const files = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const openChannel = Effect.fn("VibeHost.openChannel")(function* (
@@ -179,7 +177,6 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
             env: { ...environment, ...launch.env },
             extendEnv: false,
             shell: resolved.shell,
-            detached: platform !== "win32",
             forceKillAfter: "3 seconds",
             stdin: { stream: "pipe", endOnDone: false },
           }),
