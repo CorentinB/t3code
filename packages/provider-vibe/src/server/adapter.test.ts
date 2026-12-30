@@ -847,15 +847,13 @@ describe("VibeAdapter", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const crash = new VibeSessionClosedError({ detail: "The Mistral Vibe server stopped." });
+        const unanswered = "Vibe stopped answering. Wait a moment, then send the message again.";
         for (const { failing = "turn/start", code, cause, reason } of [
-          {
-            code: "timeout",
-            reason: "Vibe stopped answering. Wait a moment, then send the message again.",
-          },
+          { code: "timeout", reason: unanswered },
           { code: "internal_error", reason: "Vibe did not confirm the turn start" },
           { code: undefined, cause: crash, reason: crash.detail },
-          { failing: "session/context/inject", code: "timeout", reason: "Vibe stopped answering" },
-          { failing: "config/reload", code: "timeout", reason: "Vibe stopped answering" },
+          { failing: "session/context/inject", code: "timeout", reason: unanswered },
+          { failing: "config/reload", code: "timeout", reason: unanswered },
         ]) {
           let settings = "";
           const { host, fake } = yield* makeFakeVibeHost({
@@ -1097,7 +1095,7 @@ describe("VibeAdapter", () => {
         [{ code: "unauthorized" }, "sign in"],
         // A timeout closes the session, so what follows finds it closed.
         [{ code: "timeout" }, "stopped answering"],
-        [{ code: "timeout" }, "session closed"],
+        [{ code: "internal_error" }, "session closed"],
       ] as const) {
         refusal = error;
         const failure = yield* Effect.flip(

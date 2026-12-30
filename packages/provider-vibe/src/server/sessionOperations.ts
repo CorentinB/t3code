@@ -50,6 +50,7 @@ export const decodeReply =
     decode(raw).pipe(Effect.mapError((cause) => protocolError(detail, cause)));
 
 const userProblems = {
+  busy: "This Vibe session is open elsewhere. Close it there",
   unresponsive: "Vibe stopped answering. Wait a moment",
   closed: "The Vibe session closed. Wait a moment",
   invalid_config: "Vibe cannot load its settings. Check your Vibe config.toml files",
@@ -103,6 +104,8 @@ export function describeRpcError(
   const data = asRecord(cause.data);
   if (cause.code === "timeout") return userError("unresponsive", { cause });
   if (cause.code === "unauthorized") return userError("signed_out", { cause });
+  if (method === "session/resume" && data?.harnessCode === "session_busy")
+    return userError("busy", { cause });
   if (asString(data?.harnessCode)?.startsWith("store_requires_newer_"))
     return userError("outdated", { cause });
   if (data?.kind === "configuration" || data?.agentSocketOutcome === "config_error")

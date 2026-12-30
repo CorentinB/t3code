@@ -1488,7 +1488,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         request: Effect.Effect<A, E, R>,
       ) =>
         Effect.tapError(request, ({ cause }) =>
-          isVibeTimeout(cause) ? abandonSession("Vibe stopped answering") : Effect.void,
+          isVibeTimeout(cause) ? abandonSession("Vibe stopped answering", cause) : Effect.void,
         );
 
       const ensureOpen = (...args: Parameters<typeof loadThread>) =>
@@ -1836,19 +1836,12 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             changeThread,
             Effect.mapError((cause) => {
               const error = cause.cause;
-              const busy =
-                isVibeRpcError(error) &&
-                error.operation === "session/resume" &&
-                error.code === "conflict" &&
-                asRecord(error.data)?.harnessCode === "session_busy";
               // T3 replaces the session after any other error, and its native history with it.
-              if (busy || isVibeUserError(error))
+              if (isVibeUserError(error))
                 return new ProviderAdapter.ProviderAdapterThreadInUseError({
                   driver: VIBE_DRIVER_KIND,
                   providerThreadId: args.providerThread.id,
-                  detail: busy
-                    ? "This Vibe session is open elsewhere. Close it there and retry."
-                    : error.message,
+                  detail: error.message,
                   cause,
                 });
               return new ProviderAdapter.ProviderAdapterResumeThreadError({
