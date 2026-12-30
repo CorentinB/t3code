@@ -3284,9 +3284,9 @@ export const layer: Layer.Layer<
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-        // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, or it is an import with nothing to carry over. A fresh session would
-        // split the conversation.
+        // Another client is still writing to the native thread, the user must fix what blocks it,
+        // the provider may have resumed it without answering, or it is an import with nothing to
+        // carry over. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||

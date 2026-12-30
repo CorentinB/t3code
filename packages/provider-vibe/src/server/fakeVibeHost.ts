@@ -223,6 +223,8 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                     });
                   case "config/reload":
                     return Effect.succeed({});
+                  case "session/ready/wait":
+                    return Effect.succeed({ ready: true });
                   case "config/effective/read":
                     return Effect.succeed({ config: { tools: {} } });
                   case "config/read":

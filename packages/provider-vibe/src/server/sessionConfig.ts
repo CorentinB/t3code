@@ -5,13 +5,7 @@ import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
-import {
-  isVibeUserError,
-  protocolError,
-  userError,
-  type RpcCaller,
-  type VibeUserError,
-} from "./sessionOperations.ts";
+import { isVibeUserError, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
 
 const activeModelConfig = Schema.Struct({
   activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
@@ -75,9 +69,10 @@ function isBounded(rule: string, matchesFiles: boolean) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
   if (scope === "exact") return true;
-  // Vibe saves the shell test "[" as "[ *", which has no closing bracket to match other commands.
+  // Vibe saves an approved shell test as is. "[ -f a ]" only matches itself or one character,
+  // but a wildcard after the bracket reaches other commands.
   if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule))
-    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^(?:[*?]|\[.+\])/).test(rule);
+    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^(?:[*?]|\[[^\]]*\].*[*?])/).test(rule);
   const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.
@@ -88,26 +83,19 @@ function isBounded(rule: string, matchesFiles: boolean) {
   return segments[0] !== undefined && (grant !== undefined || !/[*?[]/.test(segments[0]));
 }
 
-/** Keeps a cause that already tells the user what to fix. */
-const orUserError =
-  (problem: VibeUserError["problem"]) =>
-  (cause: ReturnType<typeof protocolError> | Schema.SchemaError) =>
-    cause._tag === "ProviderAdapterProtocolError" && isVibeUserError(cause.cause)
-      ? cause
-      : userError(problem, { cause });
-
 export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: ProviderInstanceId) {
   // Vibe can add a requested level to the runtime's list. Validate against the
   // channel's original config before passing any thinking override.
   let catalog: VibeConfigReadResult["config"] | undefined;
-  let catalogSessionId: string | undefined;
   let aliases:
     | { sessionId: string; values: Readonly<Record<string, readonly string[]>> }
     | undefined;
   const reloadConfig = Effect.fnUntraced(function* (sessionId: string) {
     // Vibe can spend 30 seconds on its remote connectors before it answers.
     yield* rpc("config/reload", { sessionId }, 60_000).pipe(
-      Effect.mapError(orUserError("reload_failed")),
+      Effect.mapError((cause) =>
+        isVibeUserError(cause.cause) ? cause : userError("reload_failed", { cause }),
+      ),
     );
     catalog = undefined;
     aliases = undefined;
@@ -117,7 +105,6 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       Effect.flatMap(decodeConfig),
       Effect.mapError((cause) => protocolError("Cannot verify Vibe model settings", cause)),
     );
-    catalogSessionId = sessionId;
     return (catalog = config);
   });
   const readEffectiveConfig = Effect.fnUntraced(function* (sessionId: string) {
@@ -153,8 +140,9 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       catalog?.models?.find((m) => m.alias === slug) ??
       (catalog?.activeModel?.alias === slug ? catalog?.activeModel : undefined);
     let model = findModel(modelAlias);
-    // Before it opens a session, Vibe can answer without the models it is still downloading.
-    if (!model && modelAlias && sessionId && catalogSessionId !== sessionId) {
+    // Vibe answers without the models it is still downloading. Only a session can wait for them.
+    if (!model && modelAlias && sessionId) {
+      yield* rpc("session/ready/wait", { sessionId, modelCatalog: true });
       yield* readCatalog(sessionId);
       model = findModel(modelAlias);
     }
@@ -175,9 +163,8 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     // Catalog aliases are only exposed after session/start.
     if (!model && !sessionId && reasoningEffort)
       return { modelAlias, reasoningEffort: undefined, deferred: true };
-    if (reasoningEffort && !model?.thinkingLevels?.includes(reasoningEffort)) {
-      return yield* userError("thinking_level");
-    }
+    if (reasoningEffort && !model?.thinkingLevels?.includes(reasoningEffort))
+      return yield* userError(model ? "thinking_level" : "model");
     return { modelAlias, reasoningEffort };
   });
 
@@ -248,7 +235,13 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
       ...(modelAlias ? { modelAlias } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       sessionOnly: true,
-    }).pipe(Effect.flatMap(decodeModelWrite), Effect.mapError(orUserError("model")));
+    }).pipe(
+      Effect.flatMap((raw) =>
+        decodeModelWrite(raw).pipe(
+          Effect.mapError((cause) => protocolError("Cannot confirm Vibe model change", cause)),
+        ),
+      ),
+    );
     if (result.rejected || result.failures?.length) {
       return yield* userError("model", { cause: result.reason || result.failures?.join("; ") });
     }

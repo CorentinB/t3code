@@ -158,9 +158,9 @@ describe("VibeAdapter", () => {
         read_file: { permission: "always", allowlist: ["/project/docs/*"] },
         write_file: { permission: "always", allowlist: ["vibe-path:directory_recursive:/a/../b"] },
         bash: {
-          allowlist: ["git status", "npm *", "[ *", "/opt/tools/*"],
-          // What Vibe saves when the user always allows "ls /".
-          allowlist_extra: ["vibe-path:exact:/"],
+          allowlist: ["git status", "npm *", "[", "/opt/tools/*"],
+          // What Vibe saves when the user always allows "ls /" and shell tests.
+          allowlist_extra: ["vibe-path:exact:/", "[ -f a ]", "[[ $f == *.md ]]"],
         },
       };
       let file: Record<string, unknown> = safe;
@@ -877,7 +877,7 @@ describe("VibeAdapter", () => {
             method === refuse
               ? new VibeRpcError({
                   operation: method,
-                  code: "invalid_params",
+                  code: "unauthorized",
                   detail: "Refused",
                 })
               : undefined,
@@ -1010,17 +1010,19 @@ describe("VibeAdapter", () => {
         }
 
         // Vibe is still downloading its models when T3 first asks.
+        let downloaded = false;
         const { host } = yield* makeFakeVibeHost({
-          onRequest: ({ method, params }) =>
-            method === "config/read"
-              ? {
-                  config: {
-                    models: params.sessionId
-                      ? [{ name: "test", alias: "custom", thinkingLevels: ["high"] }]
-                      : [{ name: "default", alias: "default", thinkingLevels: ["low"] }],
-                  },
-                }
-              : undefined,
+          onRequest: ({ method, params }) => {
+            if (method === "session/ready/wait") downloaded = params.modelCatalog === true;
+            if (method === "config/read")
+              return {
+                config: {
+                  models: downloaded
+                    ? [{ name: "test", alias: "custom", thinkingLevels: ["high"] }]
+                    : [{ name: "default", alias: "default", thinkingLevels: ["low"] }],
+                },
+              };
+          },
         });
         const adapter = yield* makeVibeAdapter({ instanceId, host });
         const client = yield* AdapterHarness.open(adapter, { modelSelection });
@@ -1044,6 +1046,9 @@ describe("VibeAdapter", () => {
       for (const [error, message] of [
         [{ code: "conflict", data: { harnessCode: "session_busy" } }, "open elsewhere"],
         [{ code: "invalid_params", data: { kind: "configuration" } }, "config.toml"],
+        [{ code: "invalid_params", data: { kind: "configuration", env_key: "K" } }, "API key"],
+        [{ code: "invalid_params", detail: "Approval policy 'ask' is unavailable" }, "access mode"],
+        [{ code: "conflict", data: { harnessCode: "store_requires_newer_writer" } }, "Update Vibe"],
         [{ code: "unauthorized" }, "sign in"],
       ] as const) {
         refusal = error;

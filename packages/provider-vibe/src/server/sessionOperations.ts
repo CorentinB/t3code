@@ -19,6 +19,7 @@ import {
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
+  asRecord,
   asString,
   vibeCompactionStatus,
   vibeApprovalPolicyForRuntimeMode,
@@ -26,6 +27,7 @@ import {
   type VibePublicSessionState,
 } from "./protocol.ts";
 import { buildSnapshotMessages, VIBE_DRIVER_KIND } from "./sessionProjector.ts";
+import type { VibeRpcError } from "./stdioHost.ts";
 
 const decodeSessionOpen = Schema.decodeUnknownEffect(VibeSessionOpenResult);
 export type RpcCaller = (
@@ -47,9 +49,11 @@ const userProblems = {
   changed_while_loading: "Your Vibe settings changed while they were loading. Finish your edits",
   unsafe_setting: "Your Vibe settings would skip approvals in this access mode. Check",
   access_mode:
-    "Vibe did not apply this access mode. Check your Vibe agent profile or ask your organization",
+    "Vibe did not apply this access mode. Check your Vibe settings and agent profile, or ask your organization",
   signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
-  model: "Vibe did not accept this model. Choose another one",
+  key_conflict: "Vibe is signed in, but an API key is also set. Remove the key or sign out",
+  outdated: "A newer Vibe version saved this conversation. Update Vibe",
+  model: "Vibe did not accept this model or thinking level. Choose another one",
   thinking_level: "This Vibe model does not offer the selected thinking level. Choose another one",
   agent_profile:
     "Vibe kept a different model or thinking level. Check your active Vibe agent profile",
@@ -75,6 +79,29 @@ export const userError = (
   const error = new VibeUserError({ problem, ...rest });
   return protocolError(error.message, error);
 };
+
+/** Names what the user can fix. Vibe's own text stays in the cause. */
+export function describeRpcError(
+  method: string,
+  params: Record<string, unknown>,
+  cause: VibeRpcError,
+) {
+  const data = asRecord(cause.data);
+  if (cause.code === "unauthorized") return userError("signed_out", { cause });
+  if (asString(data?.harnessCode)?.startsWith("store_requires_newer_"))
+    return userError("outdated", { cause });
+  if (data?.kind === "configuration")
+    return userError(asString(data.env_key) ? "key_conflict" : "invalid_config", { cause });
+  if (cause.code === "invalid_params") {
+    // When a session opens, only the text tells which choice Vibe refused.
+    const policy = params.approvalPolicy ?? asRecord(params.agentConfig)?.approvalPolicy;
+    if (policy && cause.detail.includes(`'${policy}'`)) return userError("access_mode", { cause });
+    const model = asString(params.model);
+    if (method === "config/model/write" || (model && cause.detail.includes(model)))
+      return userError("model", { cause });
+  }
+  return protocolError(`Mistral Vibe RPC '${method}' failed`, cause);
+}
 
 export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(function* (input: {
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;

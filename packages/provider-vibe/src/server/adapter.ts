@@ -71,6 +71,7 @@ import {
   readVibeHistory,
   rewindVibeThread,
   vibeThreadSnapshot,
+  describeRpcError,
   isVibeUserError,
   protocolError,
   userError,
@@ -113,7 +114,8 @@ const refusedCodes = new Set([
   "stale_runtime_generation",
 ]);
 function wasRefused(error: unknown) {
-  return isVibeRpcError(error) && error.code !== undefined && refusedCodes.has(error.code);
+  const cause = isVibeUserError(error) ? error.cause : error;
+  return isVibeRpcError(cause) && cause.code !== undefined && refusedCodes.has(cause.code);
 }
 
 export interface VibeAdapterOptions {
@@ -504,14 +506,9 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       yield* updateSession("ready", null);
 
       const rpc = (method: string, params: Record<string, unknown>, timeoutMs?: number) =>
-        channel.request(method, params, timeoutMs ?? options.requestTimeoutMs ?? 30_000).pipe(
-          Effect.mapError((cause) => {
-            if (cause.code === "unauthorized") return userError("signed_out", { cause });
-            if (asRecord(cause.data)?.kind === "configuration")
-              return userError("invalid_config", { cause });
-            return protocolError(`Mistral Vibe RPC '${method}' failed: ${cause.detail}`, cause);
-          }),
-        );
+        channel
+          .request(method, params, timeoutMs ?? options.requestTimeoutMs ?? 30_000)
+          .pipe(Effect.mapError((cause) => describeRpcError(method, params, cause)));
 
       const readProcesses = Effect.fnUntraced(function* (sessionId: string) {
         const response = yield* rpc("session/read", { sessionId, history: null, turns: null }).pipe(
