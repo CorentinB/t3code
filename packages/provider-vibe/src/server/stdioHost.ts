@@ -221,7 +221,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
             (cause) =>
               new VibeRpcError({
                 operation: "spawn",
-                detail: `Failed to spawn vibe-app-server (${options.binaryPath}): ${cause instanceof Error ? cause.message : String(cause)}`,
+                detail: `Failed to spawn vibe-app-server (${options.binaryPath})`,
                 cause,
               }),
           ),

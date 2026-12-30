@@ -10,6 +10,7 @@ import { ChatAttachmentId, ChatImageAttachment } from "@t3tools/contracts/chatAt
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
@@ -65,13 +66,14 @@ describe("VibeAdapter", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped();
-      const cwd = `${root}/repo/app`;
+      const cwd = `${root}/link`;
+      yield* fs.makeDirectory(`${root}/repo/app`, { recursive: true });
+      yield* fs.symlink(`${root}/repo/app`, cwd);
       const read = readVibeSettings({ HOME: root, VIBE_HOME: "~/vibe" }, cwd);
       let previous = yield* read;
       for (const file of [
         "vibe/config.toml",
         "vibe/config.d/tools.toml",
-        "vibe/trusted_folders.toml",
         "repo/.vibe/config.toml",
         "repo/app/.vibe/config.toml",
       ]) {
@@ -143,7 +145,7 @@ describe("VibeAdapter", () => {
           });
           const result = yield* Effect.exit(client.ensureThread());
           assert.isTrue(Exit.isFailure(result));
-          assert.include(String(result), "Cannot safely use");
+          assert.match(String(result), /Cannot safely use|skip approvals/);
           assert.isFalse(fake.requests.some((r) => r.method === "turn/start"));
         }
       }),
@@ -164,10 +166,14 @@ describe("VibeAdapter", () => {
       let file: Record<string, unknown> = safe;
       // Vibe reports the rules it loaded, even after an edit it already applies.
       let loaded = file;
+      let editDuringReload: typeof file | undefined;
       const { host, fake } = yield* makeFakeVibeHost({
         settings: () => JSON.stringify(file),
         onRequest: ({ method }) => {
-          if (method === "config/reload") loaded = file;
+          if (method === "config/reload") {
+            loaded = file = editDuringReload ?? file;
+            editDuringReload = undefined;
+          }
           if (method === "config/effective/read") return { config: { tools: loaded } };
         },
       });
@@ -194,15 +200,28 @@ describe("VibeAdapter", () => {
         ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
         ["bash", { allowlist: ["[ -~]*"] }],
         ["task", { allowlist: ["[!0]*"] }],
+        ["task", { allowlist: ["[ -~ ]*"] }],
       ] as const) {
         file = { ...safe, [tool]: rule };
         const refused = yield* Effect.flip(thread.startTurn("unsafe rule"));
-        assert.include(String(refused.cause), `tools.${tool}.`);
+        assert.include(makeProviderFailure({ cause: refused }).message, `tools.${tool}.`);
       }
       assert.equal(sent("turn/start"), 2);
       file = safe;
       yield* thread.turn("safe again");
       assert.equal(sent("turn/start"), 3);
+      const edited = { ...safe, todo: { permission: "ask" } };
+      file = edited;
+      editDuringReload = { ...safe, bash: { permission: "always" } };
+      const moving = yield* Effect.flip(thread.startTurn("edited while loading"));
+      assert.include(
+        makeProviderFailure({ cause: moving }).message,
+        "changed while they were loading",
+      );
+      // Vibe still holds the refused rules, so undoing the edit must load the file again.
+      file = edited;
+      yield* thread.turn("undone edit");
+      assert.equal(sent("turn/start"), 4);
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it.effect("reports a hook refusal or a generation limit even when Vibe says completed", () =>

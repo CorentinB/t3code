@@ -6,15 +6,17 @@ import * as Path from "effect/Path";
 
 export const resolveVibeHome = Effect.fnUntraced(function* (environment: NodeJS.ProcessEnv) {
   const path = yield* Path.Path;
+  // Python's Path.home() ignores HOME on Windows.
+  const windows = (yield* HostProcess.Platform) === "win32";
   const userHome =
-    environment.HOME ?? environment.USERPROFILE ?? (yield* HostProcess.HomeDirectory);
+    (windows ? environment.USERPROFILE : environment.HOME) || (yield* HostProcess.HomeDirectory);
   const vibeHome = environment.VIBE_HOME?.trim();
   return path.resolve(vibeHome ? expandHomePath(vibeHome, userHome) : path.join(userHome, ".vibe"));
 });
 
 /**
- * The files Vibe takes tool rules from, as they are now. It uses the nearest project file it
- * trusts, so this covers every place it looks.
+ * The user and project files Vibe takes tool rules from, as they are now. Vibe uses the nearest
+ * project file it trusts, so this reads every parent. It does not cover organization policies.
  */
 export const readVibeSettings = Effect.fn("readVibeSettings")(function* (
   environment: NodeJS.ProcessEnv,
@@ -27,10 +29,14 @@ export const readVibeSettings = Effect.fn("readVibeSettings")(function* (
   const names = yield* fs.readDirectory(fragments).pipe(Effect.orElseSucceed(() => []));
   const files = [
     path.join(home, "config.toml"),
-    path.join(home, "trusted_folders.toml"),
-    ...names.toSorted().map((name) => path.join(fragments, name)),
+    ...names
+      .filter((name) => name.endsWith(".toml") && !name.startsWith("."))
+      .toSorted()
+      .map((name) => path.join(fragments, name)),
   ];
-  for (let dir = path.resolve(cwd), child = ""; dir !== child; dir = path.dirname(dir)) {
+  // Vibe looks above the folder a symlink points to.
+  const root = yield* fs.realPath(cwd).pipe(Effect.orElseSucceed(() => path.resolve(cwd)));
+  for (let dir = root, child = ""; dir !== child; dir = path.dirname(dir)) {
     files.push(path.join(dir, ".vibe", "config.toml"));
     child = dir;
   }

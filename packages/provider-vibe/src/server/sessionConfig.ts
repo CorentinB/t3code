@@ -49,6 +49,20 @@ const decodeModelWrite = Schema.decodeUnknownEffect(
 );
 export type VibeModelConfig = typeof activeModelConfig.Type;
 
+/** A problem in the user's Vibe settings. T3 shows its message in the thread. */
+class VibeSettingsError extends Schema.TaggedError<VibeSettingsError>()("VibeSettingsError", {
+  message: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {}
+
+export const settingsError = (message: string, cause?: unknown) =>
+  protocolError(message, new VibeSettingsError({ message, cause }));
+
+const unsafeSetting = (setting: string) =>
+  settingsError(
+    `Your Vibe settings would skip approvals in this access mode. Check ${setting} in Vibe, then send the message again.`,
+  );
+
 const fileTools = new Set(["read_file", "grep", "write_file", "edit"]);
 const shellTools = new Set(["bash", "git_bash", "powershell"]);
 const allowedByDefault = new Set([
@@ -65,13 +79,16 @@ const allowedByDefault = new Set([
  * A rule must start with something literal: a command, or a path's first directory.
  * Vibe matches relative file globs against absolute paths, so "*.md" covers the whole disk.
  */
-function isBounded(rule: string, matchesFiles: boolean) {
+function isBounded(rule: string, tool: string) {
   // Vibe saves these when the user always allows a path, and compares them literally.
   const [grant, scope] = /^vibe-path(?:-read)?:([a-z_]+):/.exec(rule) ?? [];
   if (scope === "exact") return true;
-  // Outside file tools, "[ … ]" and "[[ … ]]" are shell tests, not character classes.
-  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule))
-    return !(matchesFiles ? /^[A-Za-z]?[*?[]/ : /^(?:[*?]|\[(?!\[? .* \]).+\])/).test(rule);
+  if (!grant && !/^(?:[A-Za-z]:|[/\\])/.test(rule)) {
+    if (fileTools.has(tool)) return !/^[A-Za-z]?[*?[]/.test(rule);
+    // In a shell, "[ … ]" and "[[ … ]]" are tests, not character classes.
+    if (shellTools.has(tool) && /^\[\[? .* \]/.test(rule)) return true;
+    return !/^(?:[*?]|\[.+\])/.test(rule);
+  }
   const path = rule.slice(grant?.length ?? 0).replace(/^[A-Za-z]:/, "");
   const segments: string[] = [];
   // Vibe resolves ".." before matching.
@@ -93,7 +110,10 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     // Vibe can spend 30 seconds on its remote connectors before it answers.
     yield* rpc("config/reload", { sessionId }, 60_000).pipe(
       Effect.mapError((cause) =>
-        protocolError(`Cannot reload the Vibe settings. Check config.toml. ${cause.detail}`, cause),
+        settingsError(
+          "Vibe could not reload its settings. Check your Vibe config.toml files, then send the message again.",
+          cause,
+        ),
       ),
     );
     catalog = undefined;
@@ -193,26 +213,19 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
           permission !== "never" &&
           !(allowed && permission === "always")
         )
-          return yield* protocolError(
-            `Cannot safely use ${mode}. Check tools.${name}.permission in Vibe.`,
-          );
+          return yield* unsafeSetting(`tools.${name}.permission`);
         // Web fetch rules are literal origins. Vibe applies path grants before "never",
         // the project boundary and its check for sensitive files.
-        const matchesFiles = fileTools.has(name);
         if (
           name === "web_fetch" ||
-          (permission === "never" && !matchesFiles && !shellTools.has(name))
+          (permission === "never" && !fileTools.has(name) && !shellTools.has(name))
         )
           continue;
         for (const field of ["allowlist", "allowlist_extra"] as const) {
           if (
-            tool[field]?.some(
-              (rule) => typeof rule === "string" && !isBounded(rule.trim(), matchesFiles),
-            )
+            tool[field]?.some((rule) => typeof rule === "string" && !isBounded(rule.trim(), name))
           )
-            return yield* protocolError(
-              `Cannot safely use ${mode}. Check tools.${name}.${field} in Vibe.`,
-            );
+            return yield* unsafeSetting(`tools.${name}.${field}`);
         }
       }
     }

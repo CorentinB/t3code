@@ -73,7 +73,7 @@ import {
   vibeThreadSnapshot,
   protocolError,
 } from "./sessionOperations.ts";
-import { makeVibeSessionConfig, type VibeModelConfig } from "./sessionConfig.ts";
+import { makeVibeSessionConfig, settingsError, type VibeModelConfig } from "./sessionConfig.ts";
 import {
   buildPendingCallbackState,
   callbackKey,
@@ -1196,6 +1196,15 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         currentRuntimeMode = mode;
       });
 
+      /** Remembers the settings Vibe loads, unless an edit makes it unclear which ones it read. */
+      const trackSettings = Effect.fnUntraced(function* <A, E, R>(load: Effect.Effect<A, E, R>) {
+        loadedSettings = undefined;
+        const settings = yield* channel.readSettings(cwd);
+        const result = yield* load;
+        if ((yield* channel.readSettings(cwd)) === settings) loadedSettings = settings;
+        return result;
+      });
+
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
         runtimeMode: RuntimeMode | undefined,
@@ -1204,11 +1213,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         // Vibe applies edited tool rules at once, but reports the ones it loaded until
         // config/reload, which also refetches remote catalogs. Reload only after an edit.
         if (runtimeMode && runtimeMode !== "full-access") {
-          const settings = yield* channel.readSettings(cwd);
-          if (settings !== loadedSettings) {
-            yield* reloadConfig(nativeSessionId);
-            loadedSettings = settings;
+          if ((yield* channel.readSettings(cwd)) !== loadedSettings) {
             runtimeChanged = true;
+            yield* trackSettings(reloadConfig(nativeSessionId));
+            if (loadedSettings === undefined)
+              return yield* settingsError(
+                "Your Vibe settings changed while they were loading. Send the message again.",
+              );
           }
         }
         if (runtimeMode && runtimeMode !== currentRuntimeMode) {
@@ -1294,22 +1305,21 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           requestedId ? undefined : args.modelSelection,
         );
 
-        // Read first: an edit made while Vibe opens the session counts as new.
-        const settings = yield* channel.readSettings(cwd);
-        const opened = requestedId
-          ? yield* rpc("session/resume", {
+        const open = requestedId
+          ? rpc("session/resume", {
               sessionId: requestedId,
               agentConfig,
               ...(resume?.restartContinuationRunId ? { historyLimit: 500 } : {}),
               // Only a T3 restart continuation can adopt work left by the old process.
               ...(!resume?.restartNativeTurnId && !imported ? { interruptLeftTurn: true } : {}),
-            }).pipe(Effect.flatMap(decodeSessionOpen))
-          : yield* rpc("session/start", {
+            })
+          : rpc("session/start", {
               agentConfig,
               ...(modelAlias ? { model: modelAlias } : {}),
               ...(reasoningEffort ? { reasoningEffort } : {}),
               sessionOnly: true,
-            }).pipe(Effect.flatMap(decodeSessionOpen));
+            });
+        const opened = yield* trackSettings(open.pipe(Effect.flatMap(decodeSessionOpen)));
 
         if (requestedId && opened.state.session.id !== requestedId)
           return yield* protocolError("Vibe resumed a different session");
@@ -1322,7 +1332,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         nativeSessionId = opened.state.session.id;
         injectedInstructions = undefined;
         currentRuntimeMode = undefined;
-        loadedSettings = settings;
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;

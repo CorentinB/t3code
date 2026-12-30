@@ -117,14 +117,7 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
 
   if (Result.isFailure(probeResult)) {
     const cause = probeResult.failure.cause;
-    const missing =
-      isCommandMissingCause(probeResult.failure) ||
-      isCommandMissingCause(cause) ||
-      (typeof cause === "object" &&
-        cause !== null &&
-        "code" in cause &&
-        (cause as { code?: unknown }).code === "ENOENT") ||
-      /\bENOENT\b/u.test(probeResult.failure.message);
+    const missing = isCommandMissingCause(probeResult.failure) || isCommandMissingCause(cause);
     return snapshot({
       installed: !missing,
       version: null,

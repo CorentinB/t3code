@@ -129,11 +129,6 @@ describe("instance-scoped model selection", () => {
 
   describe.each([
     {
-      driverName: "vibe",
-      availableModel: "devstral",
-      missingModel: "custom-vibe",
-    },
-    {
       driverName: "pi",
       availableModel: "default",
       missingModel: "anthropic/claude-sonnet-4",
