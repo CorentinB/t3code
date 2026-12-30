@@ -28,6 +28,7 @@ import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { withAgentDeviceEnvironment } from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -36,7 +37,7 @@ import {
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { LISTENER_OWNER_ENV, listenerOwner } from "@t3tools/provider-core/server/listenerOwner";
-import { T3_CODE_BROWSER_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 
@@ -483,15 +484,21 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* publishWork(initial);
       });
 
+      const environment = withAgentDeviceEnvironment(
+        {
+          ...options.host.environment,
+          ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
+          // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
+          T3CODE_THREAD_ID: input.threadId,
+          [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
+        },
+        yield* mcpSessions.read(input.threadId),
+      );
       const channel: VibeChannel = yield* options.host
         .openChannel({
           interactive: true,
-          environment: {
-            ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
-            // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            T3CODE_THREAD_ID: input.threadId,
-            [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
-          },
+          environment,
+          threadId: input.threadId,
           startupTimeoutMs: options.requestTimeoutMs ?? 25_000,
         })
         .pipe(
@@ -1315,9 +1322,9 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* protocolError("A resumed Vibe turn is waiting for its T3 run");
         const agentConfig = yield* buildVibeAgentConfig({
           cwd,
-          threadId: args.threadId,
+          environment,
+          mcpSession: yield* mcpSessions.read(args.threadId),
           runtimePolicy: args.runtimePolicy,
-          mcpSessions,
         });
         const { modelAlias, reasoningEffort, deferred } = yield* resolveModel(
           requestedId ? undefined : args.modelSelection,
@@ -1604,7 +1611,11 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
-        const hasBrowserTools = mcpSession?.capabilities?.has("preview") === true;
+        const toolInstructions = t3OrchestrationSystemPrompt(
+          hasT3Mcp,
+          mcpSession?.capabilities?.has("device") === true,
+          mcpSession?.capabilities?.has("preview") === true,
+        );
         const runtimePrefix =
           buildRuntimeInstructions({
             agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
@@ -1612,7 +1623,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             model: session.model ?? undefined,
             reasoningEffort: currentReasoningEffort,
             runtimePolicy: turnInput.runtimePolicy,
-          }) + (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "");
+          }) + (toolInstructions ? `\n${toolInstructions.trim()}\n` : "");
 
         const { message, inlineContextLength = 0 } = turnInput;
         const handoff = message.text.slice(0, inlineContextLength);

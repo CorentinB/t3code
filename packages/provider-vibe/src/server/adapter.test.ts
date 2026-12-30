@@ -1302,6 +1302,7 @@ lines.on("line", line => {
     stalled: string,
     pending: Deferred.Deferred<void>,
   ): VibeHost => ({
+    ...host,
     openChannel: (options) =>
       host.openChannel(options).pipe(
         Effect.map((channel) => ({
@@ -1528,7 +1529,7 @@ lines.on("line", line => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("sends saved images inline without exposing the T3 attachment path", () =>
+  it.effect("sends saved images inline and names their file", () =>
     Effect.gen(function* () {
       const providerHost = yield* ProviderHost;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1554,7 +1555,7 @@ lines.on("line", line => {
         },
       });
       assert.deepStrictEqual(yield* blocks, [
-        { type: "text", text: "Read this" },
+        { type: "text", text: `Read this\n\n[Attached image "scan.jpg" is saved at: ${path}]` },
         {
           type: "image",
           attachment: {

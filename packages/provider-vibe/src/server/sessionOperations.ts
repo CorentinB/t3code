@@ -11,7 +11,10 @@ import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  type McpProviderSessionConfig,
+  withCommandsOnFirstUse,
+} from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -126,12 +129,9 @@ export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(fu
   readonly fileSystem: FileSystem.FileSystem;
 }) {
   const blocks: Array<Record<string, unknown>> = [];
-  const nonImageAttachments = input.message.attachments.filter(
-    (attachment) => !isProviderNativeImageAttachment(attachment),
-  );
   const userText = yield* providerMessageTextWithAttachmentPaths({
     text: input.message.text,
-    attachments: nonImageAttachments,
+    attachments: input.message.attachments,
     resolveAttachmentPath: input.providerHost.resolveAttachmentPath,
     resolveExtractedTextPath: input.providerHost.resolveExtractedTextPath,
   });
@@ -165,11 +165,15 @@ export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(fu
 
 export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(function* (input: {
   readonly cwd: string;
-  readonly threadId: ThreadId;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly mcpSession: McpProviderSessionConfig | undefined;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
-  readonly mcpSessions: McpProviderSessions.McpProviderSessions["Service"];
 }) {
-  const mcpSession = yield* input.mcpSessions.read(input.threadId);
+  const mcpSession = yield* withCommandsOnFirstUse(input.mcpSession, {
+    agent: "vibe",
+    cwd: input.cwd,
+    environment: input.environment,
+  });
   // Give each credential its own endpoint, even for clients that pool by URL.
   const endpoint = mcpSession ? new URL(mcpSession.endpoint) : undefined;
   if (mcpSession && endpoint) endpoint.searchParams.set("t3Session", mcpSession.providerSessionId);

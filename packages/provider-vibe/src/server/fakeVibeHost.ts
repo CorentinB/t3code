@@ -185,6 +185,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
     });
 
     const host: VibeHost = {
+      environment: {},
       openChannel: () =>
         Effect.sync(() => {
           let policy = "ask";

@@ -25,6 +25,7 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 
 import { VibeSettings } from "../settings.ts";
 import { makeVibeAdapter } from "./adapter.ts";
@@ -111,6 +112,7 @@ export const VibeDriver: ProviderDriver<
         makePendingVibeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
       refreshOnInterval: false,
       checkProvider: checkVibeProviderStatus(effectiveConfig, stdioHost, {
+        startupTimeoutMs: resolveProviderProbeTimeoutMs("vibe", 20_000, processEnvironment),
         onCatalogDiscovered: (catalog) =>
           Effect.sync(() => {
             contextWindows.clear();

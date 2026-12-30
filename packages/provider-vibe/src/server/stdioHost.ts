@@ -1,7 +1,12 @@
 import { makeJsonlFramer, type OversizedRecord } from "./jsonlFramer.ts";
 import { providerProcessExitGuidance } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
-import { AgentScope, trackAgentProcess } from "@t3tools/shared/AgentScope";
+import {
+  AgentScope,
+  createScopeStopper,
+  exitSignalFromCause,
+  trackAgentProcess,
+} from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
@@ -108,11 +113,13 @@ export interface VibeChannel {
 
 interface VibeChannelOptions {
   readonly environment?: NodeJS.ProcessEnv;
+  readonly threadId?: string;
   readonly startupTimeoutMs?: number;
   readonly interactive?: boolean;
 }
 
 export interface VibeHost {
+  readonly environment: NodeJS.ProcessEnv;
   readonly openChannel: (
     options?: VibeChannelOptions,
   ) => Effect.Effect<VibeChannel, VibeRpcError, Scope.Scope>;
@@ -182,13 +189,16 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
     openOptions?: VibeChannelOptions,
   ) {
     const startupTimeoutMs = openOptions?.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
-    const environment = { ...options.environment, ...openOptions?.environment };
+    const environment = openOptions?.environment ?? options.environment;
+    const threadId = openOptions?.threadId;
     const launch = yield* agentScope.wrap({
       command: options.binaryPath || "vibe-app-server",
       args: [],
       env: environment,
       name: "vibe",
+      threadId,
     });
+    const stopper = createScopeStopper(agentScope, launch.unit);
 
     const resolved = yield* resolveSpawnCommand(launch.command, launch.args, {
       env: environment,
@@ -221,11 +231,10 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
           ),
         );
 
-      yield* trackAgentProcess(agentScope, scope, Number(child.pid), "vibe");
+      yield* trackAgentProcess(agentScope, scope, Number(child.pid), "vibe", threadId);
       if (launch.unit !== undefined) {
-        const unit = launch.unit;
-        yield* Scope.addFinalizer(scope, agentScope.stop(unit));
-        yield* agentScope.hold(unit, Number(child.pid));
+        yield* Scope.addFinalizer(scope, stopper.stop());
+        yield* agentScope.hold(launch.unit, Number(child.pid));
       }
       let childExited = false;
       const exitDeferred = yield* Deferred.make<number | undefined>();
@@ -378,9 +387,10 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
 
       yield* child.exitCode.pipe(
         Effect.matchEffect({
-          onFailure: () => {
+          onFailure: (error) => {
             childExited = true;
-            return Deferred.succeed(exitDeferred, undefined);
+            const reapScope = stopper.stop(exitSignalFromCause(error) === "SIGKILL");
+            return Deferred.succeed(exitDeferred, undefined).pipe(Effect.andThen(reapScope));
           },
           onSuccess: (code) => {
             childExited = true;
@@ -389,6 +399,7 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
         }),
         Effect.forkIn(scope),
       );
+      yield* Scope.addFinalizer(scope, Effect.sync(stopper.beginTeardown));
 
       yield* child.stderr.pipe(
         Stream.decodeText(),
@@ -524,5 +535,5 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       } satisfies VibeChannel;
     }).pipe(Effect.onError(() => Scope.close(scope, Exit.void)));
   });
-  return { openChannel } satisfies VibeHost;
+  return { environment: options.environment, openChannel } satisfies VibeHost;
 });

@@ -981,7 +981,7 @@ export const layer: Layer.Layer<
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
           readonly unlessInterruptRequested?: boolean;
-          readonly keepStoredBackgroundTasks?: boolean;
+          readonly loadedFromBackgroundTasks?: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
         };
       }) {
         const completedAt = input.completedAt ?? (yield* DateTime.now);
@@ -1320,7 +1320,7 @@ export const layer: Layer.Layer<
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
-            keepStoredBackgroundTasks: input.writeIfRunCurrent.keepStoredBackgroundTasks === true,
+            loadedFromBackgroundTasks: input.writeIfRunCurrent.loadedFromBackgroundTasks,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
                   unlessInterruptRequested: {
@@ -2928,7 +2928,12 @@ export const layer: Layer.Layer<
                       writeIfRunCurrent: {
                         activeAttemptId: input.attempt.id,
                         expectedStatus: "running",
-                        keepStoredBackgroundTasks: sessionOwnsBackgroundWork,
+                        ...(sessionOwnsBackgroundWork
+                          ? {
+                              loadedFromBackgroundTasks:
+                                providerThread.pendingBackgroundTasks ?? [],
+                            }
+                          : {}),
                       },
                       openRunOwnedSubagents: openSubagents,
                       // The subscription is closing, so no child can settle later, whatever the root's
@@ -3149,7 +3154,12 @@ export const layer: Layer.Layer<
                           writeIfRunCurrent: {
                             activeAttemptId: input.attempt.id,
                             expectedStatus: "running",
-                            keepStoredBackgroundTasks: sessionOwnsBackgroundWork,
+                            ...(sessionOwnsBackgroundWork
+                              ? {
+                                  loadedFromBackgroundTasks:
+                                    providerThread.pendingBackgroundTasks ?? [],
+                                }
+                              : {}),
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(
