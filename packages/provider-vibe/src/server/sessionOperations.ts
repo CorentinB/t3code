@@ -50,6 +50,8 @@ export const decodeReply =
     decode(raw).pipe(Effect.mapError((cause) => protocolError(detail, cause)));
 
 const userProblems = {
+  unresponsive: "Vibe stopped answering. Wait a moment",
+  closed: "The Vibe session closed. Wait a moment",
   invalid_config: "Vibe cannot load its settings. Check your Vibe config.toml files",
   reload_failed: "Vibe could not reload its settings. If you edited a config.toml file, check it",
   changed_while_loading: "Your Vibe settings changed while they were loading. Finish your edits",
@@ -65,7 +67,7 @@ const userProblems = {
     "Vibe kept a different model or thinking level. Check your active Vibe agent profile",
 };
 
-/** A Vibe problem the user can fix. T3 shows its message in the thread. */
+/** A Vibe problem the user can fix or retry. T3 shows its message in the thread. */
 export class VibeUserError extends Schema.TaggedError<VibeUserError>()("VibeUserError", {
   problem: Schema.Literals(Object.keys(userProblems) as Array<keyof typeof userProblems>),
   setting: Schema.optional(Schema.String),
@@ -78,6 +80,8 @@ export class VibeUserError extends Schema.TaggedError<VibeUserError>()("VibeUser
 }
 
 export const isVibeUserError = Schema.is(VibeUserError);
+export const isVibeTimeout = (error: unknown) =>
+  isVibeUserError(error) && error.problem === "unresponsive";
 
 export const userError = (
   problem: VibeUserError["problem"],
@@ -97,6 +101,7 @@ export function describeRpcError(
   cause: VibeRpcError,
 ) {
   const data = asRecord(cause.data);
+  if (cause.code === "timeout") return userError("unresponsive", { cause });
   if (cause.code === "unauthorized") return userError("signed_out", { cause });
   if (asString(data?.harnessCode)?.startsWith("store_requires_newer_"))
     return userError("outdated", { cause });

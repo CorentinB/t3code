@@ -61,7 +61,6 @@ export class VibeSessionClosedError extends Schema.TaggedError<VibeSessionClosed
 }
 
 export const isVibeRpcError = Schema.is(VibeRpcError);
-export const isVibeTimeout = (error: unknown) => isVibeRpcError(error) && error.code === "timeout";
 const decodeInitializeResult = Schema.decodeUnknownOption(VibeInitializeResultSchema);
 const jsonLine = Schema.fromJsonString(Schema.Unknown);
 const decodeJsonLine = Schema.decodeUnknownOption(jsonLine);

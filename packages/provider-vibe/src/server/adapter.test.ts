@@ -847,10 +847,12 @@ describe("VibeAdapter", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const crash = new VibeSessionClosedError({ detail: "The Mistral Vibe server stopped." });
-        const unconfirmed = "Vibe did not confirm the turn start";
         for (const { failing = "turn/start", code, cause, reason } of [
-          { code: "timeout", reason: unconfirmed },
-          { code: "internal_error", reason: unconfirmed },
+          {
+            code: "timeout",
+            reason: "Vibe stopped answering. Wait a moment, then send the message again.",
+          },
+          { code: "internal_error", reason: "Vibe did not confirm the turn start" },
           { code: undefined, cause: crash, reason: crash.detail },
           { failing: "session/context/inject", code: "timeout", reason: "Vibe stopped answering" },
           { failing: "config/reload", code: "timeout", reason: "Vibe stopped answering" },
@@ -1075,7 +1077,7 @@ describe("VibeAdapter", () => {
   it.effect("keeps the native session when a retry can still resume it", () =>
     Effect.gen(function* () {
       let refusal: Partial<VibeRpcError> = {};
-      const { host } = yield* makeFakeVibeHost({
+      const { host, fake } = yield* makeFakeVibeHost({
         onRequest: ({ method }) =>
           method === "session/resume"
             ? new VibeRpcError({ operation: method, detail: "Refused", ...refusal })
@@ -1093,8 +1095,9 @@ describe("VibeAdapter", () => {
         [{ code: "invalid_params", detail: "Approval policy 'ask' is unavailable" }, "access mode"],
         [{ code: "conflict", data: { harnessCode: "store_requires_newer_writer" } }, "Update Vibe"],
         [{ code: "unauthorized" }, "sign in"],
-        // Closes the session, so it comes last.
+        // A timeout closes the session, so what follows finds it closed.
         [{ code: "timeout" }, "stopped answering"],
+        [{ code: "timeout" }, "session closed"],
       ] as const) {
         refusal = error;
         const failure = yield* Effect.flip(
@@ -1103,6 +1106,7 @@ describe("VibeAdapter", () => {
         assert.equal(failure._tag, "ProviderAdapterThreadInUseError");
         assert.include(makeProviderFailure({ cause: failure }).message, message);
       }
+      assert.isTrue(fake.isClosed());
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 

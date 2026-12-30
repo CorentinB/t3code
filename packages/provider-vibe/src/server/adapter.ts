@@ -41,7 +41,6 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 
 import {
   isVibeRpcError,
-  isVibeTimeout,
   type VibeChannel,
   type VibeHost,
   type VibeNotification,
@@ -76,6 +75,7 @@ import {
   decodeReply,
   decodeSessionOpen,
   describeRpcError,
+  isVibeTimeout,
   isVibeUserError,
   protocolError,
   userError,
@@ -1266,7 +1266,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       ) {
         const imported = resume?.importedNativeSession;
         if (closed || broken) {
-          return yield* protocolError("Mistral Vibe session is unavailable; reopen the session");
+          return yield* userError("closed");
         }
         if (active) {
           return yield* protocolError("Cannot switch Mistral Vibe session during an active turn");
@@ -1841,19 +1841,14 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
                 error.operation === "session/resume" &&
                 error.code === "conflict" &&
                 asRecord(error.data)?.harnessCode === "session_busy";
-              const detail = busy
-                ? "This Vibe session is open elsewhere. Close it there and retry."
-                : isVibeTimeout(error)
-                  ? "Vibe stopped answering. Send the message again."
-                  : isVibeUserError(error)
-                    ? error.message
-                    : undefined;
               // T3 replaces the session after any other error, and its native history with it.
-              if (detail)
+              if (busy || isVibeUserError(error))
                 return new ProviderAdapter.ProviderAdapterThreadInUseError({
                   driver: VIBE_DRIVER_KIND,
                   providerThreadId: args.providerThread.id,
-                  detail,
+                  detail: busy
+                    ? "This Vibe session is open elsewhere. Close it there and retry."
+                    : error.message,
                   cause,
                 });
               return new ProviderAdapter.ProviderAdapterResumeThreadError({

@@ -37,6 +37,7 @@ export interface FakeVibeChannelControls {
   ) => void;
   readonly emitTextTurn: (turnId: string, text: string) => void;
   readonly disconnect: (reason?: string) => Effect.Effect<void>;
+  readonly isClosed: () => boolean;
   readonly requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }>;
 }
 
@@ -141,6 +142,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       });
     };
 
+    let closed = false;
     const dispatchClose = (detail: string) =>
       Effect.sync(() => {
         const reason = new VibeSessionClosedError({ detail });
@@ -153,6 +155,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       sendServerRequest,
       emitTextTurn,
       disconnect: (reason = "Fake Vibe transport crashed") => dispatchClose(reason),
+      isClosed: () => closed,
       requests,
     };
 
@@ -188,7 +191,10 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
           let activeModel = { alias: "test-model", thinking: "high" };
           const channel: VibeChannel = {
             // The real close waits for the process, so the adapter sees the event first.
-            close: dispatchClose("T3 Code closed the Mistral Vibe session. Try again.").pipe(
+            close: Effect.sync(() => {
+              closed = true;
+            }).pipe(
+              Effect.andThen(dispatchClose("T3 Code closed the Mistral Vibe session. Try again.")),
               Effect.andThen(Effect.yieldNow),
             ),
             readSettings: () => Effect.sync(() => options.settings?.() ?? ""),

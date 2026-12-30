@@ -390,8 +390,8 @@ export class ProviderAdapterResumeThreadError extends Schema.TaggedError<Provide
 
 /**
  * The native thread is intact but cannot open yet: another process owns its
- * writes, or the user must fix something first. Starting a replacement would
- * split the conversation, so callers must not fall back.
+ * writes, the user must fix something first, or the provider stopped answering.
+ * Starting a replacement would split the conversation, so callers must not fall back.
  */
 export class ProviderAdapterThreadInUseError extends Schema.TaggedError<ProviderAdapterThreadInUseError>()(
   "ProviderAdapterThreadInUseError",
