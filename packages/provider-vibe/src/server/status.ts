@@ -10,6 +10,7 @@ import {
   providerModelsFromSettings,
   type ProviderProbeResult,
   providerProbeEnvironment,
+  type ServerProviderPresentation,
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import type { VibeSettings } from "../settings.ts";
@@ -26,12 +27,12 @@ import {
   supportedRuntimeModes,
 } from "./protocol.ts";
 
-const VIBE_PRESENTATION = {
+// Lists no access modes until Vibe reports them: T3 lowers a thread whose mode is not listed.
+const VIBE_PRESENTATION: ServerProviderPresentation = {
   displayName: "Mistral Vibe",
   showInteractionModeToggle: false,
   reportsContextWindow: true,
-  supportedRuntimeModes: ["approval-required"],
-} as const;
+};
 
 const FALLBACK_CAPABILITIES = vibeModelCapabilities();
 const decodeSetupStatus = Schema.decodeUnknownOption(VibeSetupStatusResult);
@@ -92,10 +93,10 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
 ) {
   if (!settings.enabled) return yield* makePendingVibeProvider(settings);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  let modes: ReturnType<typeof supportedRuntimeModes> = ["approval-required"];
+  let presentation = VIBE_PRESENTATION;
   const snapshot = (probe: ProviderProbeResult, models: ReadonlyArray<ServerProviderModel> = []) =>
     buildServerProvider({
-      presentation: { ...VIBE_PRESENTATION, supportedRuntimeModes: modes },
+      presentation,
       enabled: true,
       checkedAt,
       models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
@@ -114,7 +115,10 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
       const { approvalPolicies } = yield* channel
         .request("agents/list", {})
         .pipe(Effect.flatMap(decodePolicies));
-      modes = supportedRuntimeModes(approvalPolicies.map((policy) => policy.name));
+      presentation = {
+        ...VIBE_PRESENTATION,
+        supportedRuntimeModes: supportedRuntimeModes(approvalPolicies.map((policy) => policy.name)),
+      };
       const rawSetup = yield* channel
         .request("setup/status", {}, 5_000)
         .pipe(Effect.orElseSucceed(() => undefined));

@@ -1,7 +1,7 @@
 import { describe, it, assert } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { checkVibeProviderStatus } from "./status.ts";
+import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
 import { ENABLED_VIBE_SETTINGS, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
 describe("checkVibeProviderStatus", () => {
@@ -37,6 +37,9 @@ describe("checkVibeProviderStatus", () => {
       assert.strictEqual(snapshot.version, "3.2.2");
       assert.strictEqual(snapshot.auth.status, "authenticated");
       assert.strictEqual(snapshot.auth.label, "Mistral account");
+      // A thread resumed before Vibe answers must keep its own access mode.
+      const pending = yield* makePendingVibeProvider(ENABLED_VIBE_SETTINGS);
+      assert.isUndefined(pending.supportedRuntimeModes);
       assert.deepStrictEqual(snapshot.supportedRuntimeModes, [
         "approval-required",
         "auto-accept-edits",
