@@ -53,6 +53,7 @@ import {
   applyVibeJsonPatch,
   asRecord,
   asString,
+  decodePolicies,
   isVibeUsageLimitError,
   toVibeApprovalCallbackOutput,
   toVibeUserInputCallbackOutput,
@@ -1233,11 +1234,49 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         return result;
       });
 
+      const changeAccessMode = Effect.fnUntraced(function* (
+        sessionId: string,
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
+      ) {
+        const approvalPolicy = vibeApprovalPolicyForRuntimeMode(runtimePolicy.runtimeMode);
+        const refusal = yield* rpc("session/approvalPolicy/update", {
+          sessionId,
+          approvalPolicy,
+        }).pipe(
+          Effect.as(undefined),
+          Effect.catchIf(
+            ({ cause }) =>
+              runtimePolicy.runtimeMode === "auto" &&
+              isVibeUserError(cause) &&
+              cause.problem === "access_mode",
+            Effect.succeed,
+          ),
+        );
+        if (!refusal) return;
+        // Vibe can offer Auto and still refuse it in a session opened in another mode. Reopening
+        // the session applies it, and keeps the history and background work.
+        const { approvalPolicies } = yield* rpc("agents/list", {}).pipe(
+          Effect.flatMap(decodeReply(decodePolicies, "Cannot read Vibe access modes")),
+        );
+        if (!approvalPolicies.some(({ name }) => name === approvalPolicy)) return yield* refusal;
+        currentRuntimeMode = undefined;
+        yield* rpc("session/resume", {
+          sessionId,
+          agentConfig: yield* buildVibeAgentConfig({
+            cwd,
+            environment,
+            mcpSession: yield* mcpSessions.read(input.threadId),
+            runtimePolicy,
+          }),
+        });
+      });
+
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
-        runtimeMode: RuntimeMode | undefined,
+        runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy | undefined,
       ) {
         if (!nativeSessionId) return;
+        const runtimeMode = runtimePolicy?.runtimeMode;
         // Vibe applies edited tool rules at once, but reports the ones it loaded until
         // config/reload, which also refetches remote catalogs. Reload only after an edit.
         if (runtimeMode && runtimeMode !== "full-access") {
@@ -1247,12 +1286,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             if (loadedSettings === undefined) return yield* userError("changed_while_loading");
           }
         }
-        if (runtimeMode && runtimeMode !== currentRuntimeMode) {
-          yield* rpc("session/approvalPolicy/update", {
-            sessionId: nativeSessionId,
-            approvalPolicy: vibeApprovalPolicyForRuntimeMode(runtimeMode),
-          });
-        }
+        if (runtimePolicy && runtimeMode !== currentRuntimeMode)
+          yield* changeAccessMode(nativeSessionId, runtimePolicy);
         if (runtimeMode && (runtimeMode !== currentRuntimeMode || runtimeChanged))
           yield* verifyRuntime(nativeSessionId, runtimeMode);
         if (selection) {
@@ -1315,7 +1350,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           thread.appThreadId === args.threadId
         ) {
           if (!restartLoad && !resume)
-            yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy.runtimeMode);
+            yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy);
           return thread;
         }
         if (restartLoad)
@@ -1455,7 +1490,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           );
         }
         if (requestedId && !restartLoad && !resume) {
-          yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy.runtimeMode);
+          yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy);
         }
         // Vibe drops, for the whole session, MCP tools it finds while the first input creates its
         // agent. Without an answer in time, the message still goes out.
@@ -1622,7 +1657,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           setOffered(true);
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
-        yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy.runtimeMode);
+        yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
         const hasT3Mcp = mcpSession !== undefined;
         // Compared one by one, so a model change does not repeat the long tool guidance.

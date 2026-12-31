@@ -850,6 +850,42 @@ describe("VibeAdapter", () => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
+  it.effect("reopens the session for Auto only while Vibe offers it", () =>
+    Effect.gen(function* () {
+      let offered = true;
+      const { host, fake } = yield* makeFakeVibeHost({
+        onRequest: ({ method, params }) => {
+          if (method === "agents/list" && !offered) return { approvalPolicies: [{ name: "ask" }] };
+          // What Vibe 3.2.9 answers when only its default policy makes smart-approve available.
+          if (method === "session/approvalPolicy/update" && params.approvalPolicy !== "ask")
+            return new VibeRpcError({
+              operation: method,
+              code: "invalid_params",
+              detail: `Agent '${String(params.approvalPolicy)}' is not available.`,
+            });
+        },
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+      const thread = yield* client.ensureThread();
+      const turn = (runtimeMode: "auto" | "approval-required" | "full-access") =>
+        thread.turn("Hello", { runtimePolicy: { runtimeMode } });
+      const reopened = () =>
+        fake.requests.flatMap(({ method, params }) =>
+          method === "session/resume" ? [params.sessionId] : [],
+        );
+      yield* turn("auto");
+      assert.deepEqual(reopened(), [fake.sessionId()]);
+      yield* turn("approval-required");
+      offered = false;
+      for (const mode of ["auto", "full-access"] as const) {
+        const refused = yield* Effect.flip(turn(mode));
+        assert.include(String(refused.cause), "did not apply this access mode");
+      }
+      assert.lengthOf(reopened(), 1);
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
   it.effect("stops a session when Vibe does not confirm the turn or its context", () =>
     Effect.scoped(
       Effect.gen(function* () {
