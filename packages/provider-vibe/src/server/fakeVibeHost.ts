@@ -219,9 +219,12 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                 switch (method) {
                   case "agents/list":
                     return Effect.succeed({
-                      approvalPolicies: ["ask", "accept-edits", "auto-approve"].map((name) => ({
-                        name,
-                      })),
+                      approvalPolicies: [
+                        { name: "ask" },
+                        { name: "accept-edits" },
+                        { name: "smart-approve" },
+                        { name: "auto-approve" },
+                      ],
                     });
                   case "runtime/read":
                     return Effect.succeed({

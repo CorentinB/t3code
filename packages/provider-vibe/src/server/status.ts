@@ -1,3 +1,4 @@
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ServerProviderModel } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -10,7 +11,6 @@ import {
   providerModelsFromSettings,
   type ProviderProbeResult,
   providerProbeEnvironment,
-  type ServerProviderPresentation,
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import type { VibeSettings } from "../settings.ts";
@@ -27,12 +27,15 @@ import {
   supportedRuntimeModes,
 } from "./protocol.ts";
 
-// Lists no access modes until Vibe reports them: T3 lowers a thread whose mode is not listed.
-const VIBE_PRESENTATION: ServerProviderPresentation = {
+const VIBE_PRESENTATION = {
   displayName: "Mistral Vibe",
   showInteractionModeToggle: false,
   reportsContextWindow: true,
-};
+  // Until Vibe reports its modes. T3 lowers a thread whose mode is not listed. Auto is left out
+  // because Vibe opens a session in it even when it does not offer it. For the others, Vibe or
+  // the adapter's runtime check refuses.
+  supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+} as const;
 
 const FALLBACK_CAPABILITIES = vibeModelCapabilities();
 const decodeSetupStatus = Schema.decodeUnknownOption(VibeSetupStatusResult);
@@ -93,10 +96,10 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
 ) {
   if (!settings.enabled) return yield* makePendingVibeProvider(settings);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  let presentation = VIBE_PRESENTATION;
+  let modes: ReadonlyArray<RuntimeMode> = VIBE_PRESENTATION.supportedRuntimeModes;
   const snapshot = (probe: ProviderProbeResult, models: ReadonlyArray<ServerProviderModel> = []) =>
     buildServerProvider({
-      presentation,
+      presentation: { ...VIBE_PRESENTATION, supportedRuntimeModes: modes },
       enabled: true,
       checkedAt,
       models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
@@ -115,10 +118,7 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
       const { approvalPolicies } = yield* channel
         .request("agents/list", {})
         .pipe(Effect.flatMap(decodePolicies));
-      presentation = {
-        ...VIBE_PRESENTATION,
-        supportedRuntimeModes: supportedRuntimeModes(approvalPolicies.map((policy) => policy.name)),
-      };
+      modes = supportedRuntimeModes(approvalPolicies.map((policy) => policy.name));
       const rawSetup = yield* channel
         .request("setup/status", {}, 5_000)
         .pipe(Effect.orElseSucceed(() => undefined));

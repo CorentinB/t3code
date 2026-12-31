@@ -37,10 +37,15 @@ describe("checkVibeProviderStatus", () => {
       assert.strictEqual(snapshot.version, "3.2.2");
       assert.strictEqual(snapshot.auth.status, "authenticated");
       assert.strictEqual(snapshot.auth.label, "Mistral account");
-      // A thread resumed before Vibe answers must keep its own access mode.
-      const pending = yield* makePendingVibeProvider(ENABLED_VIBE_SETTINGS);
-      assert.isUndefined(pending.supportedRuntimeModes);
       assert.deepStrictEqual(snapshot.supportedRuntimeModes, [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access",
+      ]);
+      // Before Vibe answers, a resumed thread keeps its access mode, except Auto.
+      const pending = yield* makePendingVibeProvider(ENABLED_VIBE_SETTINGS);
+      assert.deepStrictEqual(pending.supportedRuntimeModes, [
         "approval-required",
         "auto-accept-edits",
         "full-access",
