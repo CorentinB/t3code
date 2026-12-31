@@ -205,17 +205,15 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
             request: (method, params, timeoutMs) =>
               Effect.suspend(() => {
                 requests.push({ method, params });
+                const custom = options.onRequest?.({ method, params, timeoutMs, fake: controls });
+                if (isVibeRpcError(custom))
+                  return Effect.yieldNow.pipe(Effect.andThen(Effect.fail(custom)));
                 if (method === "session/start" || method === "session/resume") {
                   policy = (params.agentConfig as { approvalPolicy: string }).approvalPolicy;
                 }
                 if (method === "session/approvalPolicy/update")
                   policy = String(params.approvalPolicy);
-                if (options.onRequest) {
-                  const custom = options.onRequest({ method, params, timeoutMs, fake: controls });
-                  if (isVibeRpcError(custom))
-                    return Effect.yieldNow.pipe(Effect.andThen(Effect.fail(custom)));
-                  if (custom !== undefined) return Effect.succeed(custom);
-                }
+                if (custom !== undefined) return Effect.succeed(custom);
                 switch (method) {
                   case "agents/list":
                     return Effect.succeed({

@@ -1234,42 +1234,51 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         return result;
       });
 
+      // Vibe finishes a change even after Stop, so the next message must not send its mode sooner.
+      // Reopening a session leaves its sub-agents in their old mode. Only an update changes it.
       const changeAccessMode = Effect.fnUntraced(function* (
         sessionId: string,
         runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
+        currentRuntimeMode = undefined;
         const approvalPolicy = vibeApprovalPolicyForRuntimeMode(runtimePolicy.runtimeMode);
-        const refusal = yield* rpc("session/approvalPolicy/update", {
-          sessionId,
-          approvalPolicy,
-        }).pipe(
+        const update = rpc("session/approvalPolicy/update", { sessionId, approvalPolicy });
+        // Vibe can offer Auto and still refuse it in a session opened in another mode. When the
+        // settings or the organization exclude Auto, the text gives that reason instead.
+        const refusal = yield* update.pipe(
           Effect.as(undefined),
           Effect.catchIf(
             ({ cause }) =>
-              runtimePolicy.runtimeMode === "auto" &&
               isVibeUserError(cause) &&
-              cause.problem === "access_mode",
+              isVibeRpcError(cause.cause) &&
+              cause.cause.detail.includes("'smart-approve' is not available"),
             Effect.succeed,
           ),
         );
         if (!refusal) return;
-        // Vibe can offer Auto and still refuse it in a session opened in another mode. Reopening
-        // the session applies it, and keeps the history and background work.
         const { approvalPolicies } = yield* rpc("agents/list", {}).pipe(
           Effect.flatMap(decodeReply(decodePolicies, "Cannot read Vibe access modes")),
         );
         if (!approvalPolicies.some(({ name }) => name === approvalPolicy)) return yield* refusal;
-        currentRuntimeMode = undefined;
-        yield* rpc("session/resume", {
-          sessionId,
-          agentConfig: yield* buildVibeAgentConfig({
-            cwd,
-            environment,
-            mcpSession: yield* mcpSessions.read(input.threadId),
-            runtimePolicy,
-          }),
+        const agentConfig = yield* buildVibeAgentConfig({
+          cwd,
+          environment,
+          mcpSession: yield* mcpSessions.read(thread?.appThreadId ?? input.threadId),
+          runtimePolicy,
         });
-      });
+        // Reopening the session in Auto keeps its history and background work. Only the reply
+        // reports work that ended meanwhile, and events sent right after it are more recent.
+        yield* holdEvents;
+        yield* trackSettings(
+          rpc("session/resume", { sessionId, agentConfig }).pipe(
+            Effect.flatMap(decodeReply(decodeSessionOpen, "Unexpected Vibe session reply")),
+            Effect.flatMap(({ state }) =>
+              eventPermit.withPermits(1)(syncBackground(sessionId, state)),
+            ),
+          ),
+        ).pipe(Effect.ensuring(eventPermit.withPermits(1)(drainEvents)));
+        yield* update;
+      }, Effect.uninterruptible);
 
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
@@ -1400,6 +1409,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;
+          if (requestedId) yield* changeAccessMode(opened.state.session.id, args.runtimePolicy);
           yield* verifyRuntime(opened.state.session.id, args.runtimePolicy.runtimeMode);
           if (requestedId) return;
           if (selectionDiffers(modelAlias, reasoningEffort)) {
