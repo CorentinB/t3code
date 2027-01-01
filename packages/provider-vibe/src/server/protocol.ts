@@ -93,6 +93,7 @@ export const VibePublicSession = Schema.Struct({
 export type VibePublicSession = typeof VibePublicSession.Type;
 
 export const VibePublicSessionState = Schema.Struct({
+  eventId: Schema.optional(Schema.Number),
   session: VibePublicSession,
   history: Schema.optional(Schema.NullOr(Schema.Array(JsonObject))),
   historyBeforeCursor: Schema.optional(Schema.NullOr(Schema.String)),

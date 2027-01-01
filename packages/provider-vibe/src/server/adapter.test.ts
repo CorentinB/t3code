@@ -149,6 +149,20 @@ describe("VibeAdapter", () => {
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
+  // What Vibe 3.2.9 does when its settings set smart_approve_available to false.
+  const refuseAutoUntilReopened = (reason: string) => {
+    let reopened = false;
+    return ({ method, params }: { method: string; params: Record<string, unknown> }) => {
+      if (method === "session/resume") reopened = true;
+      if (reopened || params.approvalPolicy !== "smart-approve") return;
+      return new VibeRpcError({
+        operation: method,
+        code: "invalid_params",
+        detail: `Agent 'smart-approve' ${reason}`,
+      });
+    };
+  };
+
   it.effect("rechecks edited tool rules before each supervised turn", () =>
     Effect.gen(function* () {
       const safe = {
@@ -170,15 +184,17 @@ describe("VibeAdapter", () => {
       let file: Record<string, unknown> = safe;
       // Vibe reports the rules it loaded, even after an edit it already applies.
       let loaded = file;
-      let editDuringReload: typeof file | undefined;
+      let editDuringLoad: typeof file | undefined;
+      const refuse = refuseAutoUntilReopened("is not available.");
       const { host, fake } = yield* makeFakeVibeHost({
         settings: () => JSON.stringify(file),
-        onRequest: ({ method }) => {
-          if (method === "config/reload") {
-            loaded = file = editDuringReload ?? file;
-            editDuringReload = undefined;
+        onRequest: (request) => {
+          if (request.method === "config/reload" || request.method === "session/resume") {
+            loaded = file = editDuringLoad ?? file;
+            editDuringLoad = undefined;
           }
-          if (method === "config/effective/read") return { config: { tools: loaded } };
+          if (request.method === "config/effective/read") return { config: { tools: loaded } };
+          return refuse(request);
         },
       });
       const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
@@ -219,7 +235,7 @@ describe("VibeAdapter", () => {
       assert.equal(sent("turn/start"), 3);
       const edited = { ...safe, todo: { permission: "ask" } };
       file = edited;
-      editDuringReload = { ...safe, bash: { permission: "always" } };
+      editDuringLoad = { ...safe, bash: { permission: "always" } };
       const moving = yield* Effect.flip(thread.startTurn("edited while loading"));
       assert.include(
         makeProviderFailure({ cause: moving }).message,
@@ -229,6 +245,14 @@ describe("VibeAdapter", () => {
       file = edited;
       yield* thread.turn("undone edit");
       assert.equal(sent("turn/start"), 4);
+      editDuringLoad = safe;
+      const reopening = yield* Effect.flip(
+        thread.startTurn("edited while reopening", { runtimePolicy: { runtimeMode: "auto" } }),
+      );
+      assert.include(
+        makeProviderFailure({ cause: reopening }).message,
+        "changed while they were loading",
+      );
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it.effect("reports a hook refusal or a generation limit even when Vibe says completed", () =>
@@ -851,20 +875,6 @@ describe("VibeAdapter", () => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  // Vibe 3.2.9 only accepts smart-approve in a session that was opened with it.
-  const refuseAutoUntilReopened = (reason: string) => {
-    let reopened = false;
-    return ({ method, params }: { method: string; params: Record<string, unknown> }) => {
-      if (method === "session/resume") reopened = true;
-      if (reopened || params.approvalPolicy !== "smart-approve") return;
-      return new VibeRpcError({
-        operation: method,
-        code: "invalid_params",
-        detail: `Agent 'smart-approve' ${reason}`,
-      });
-    };
-  };
-
   it.effect.each([
     { vibe: "offers it", offered: true, reason: "is not available.", reopened: true },
     { vibe: "stopped offering it", offered: false, reason: "is not available.", reopened: false },
@@ -881,21 +891,39 @@ describe("VibeAdapter", () => {
         onRequest: (request) => {
           if (request.method === "agents/list" && !offered)
             return { approvalPolicies: [{ name: "ask" }] };
-          if (request.method === "session/resume") {
-            refuse(request);
-            const id = request.fake.sessionId();
-            return { state: { session: { id }, backgroundProcesses: [] } };
-          }
-          return refuse(request);
+          if (request.method !== "session/resume") return refuse(request);
+          refuse(request);
+          // The reply covers events up to its own number, but newer ones can be read before it.
+          emitCheckRunning(8);
+          emitChild(9, "old", "running");
+          emitChild(11, "new", "idle");
+          return {
+            state: {
+              session: { id: request.fake.sessionId() },
+              eventId: 10,
+              backgroundProcesses: [],
+              childSessions: [{ id: "new", status: { type: "running" } }],
+            },
+          };
         },
+        beforeResponse: () => Effect.yieldNow,
       });
+      const emitCheckRunning = (eventId: number) =>
+        fake.emitNotification("session/snapshot", {
+          sessionId: fake.sessionId(),
+          eventId,
+          state: { eventId, backgroundProcesses: [{ processId: "check", status: "running" }] },
+        });
+      const emitChild = (eventId: number, id: string, type: string) =>
+        fake.emitNotification("session/childSessionUpdated", {
+          sessionId: fake.sessionId(),
+          eventId,
+          childSession: { id, status: { type } },
+        });
       const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
       const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
       const thread = yield* client.ensureThread();
-      fake.emitNotification("session/snapshot", {
-        sessionId: fake.sessionId(),
-        state: { backgroundProcesses: [{ processId: "check", status: "running" }] },
-      });
+      emitCheckRunning(7);
       const result = yield* Effect.exit(
         thread.turn("Hello", { runtimePolicy: { runtimeMode: "auto" } }),
       );
@@ -914,9 +942,10 @@ describe("VibeAdapter", () => {
   );
 
   it.effect.each([
-    { runtimeMode: "full-access", request: "session/approvalPolicy/update" },
-    { runtimeMode: "auto", request: "session/resume" },
-  ] as const)("finishes a stopped change to $runtimeMode before the next one", (stopped) =>
+    { runtimeMode: "full-access", request: "session/approvalPolicy/update", finished: true },
+    { runtimeMode: "auto", request: "agents/list", finished: false },
+    { runtimeMode: "auto", request: "session/resume", finished: true },
+  ] as const)("leaves no change to $runtimeMode running after Stop during $request", (stopped) =>
     Effect.gen(function* () {
       const reached = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
@@ -946,7 +975,7 @@ describe("VibeAdapter", () => {
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(stop);
       yield* thread.turn("Hello", { runtimePolicy: { runtimeMode: "approval-required" } });
-      assert.isTrue(nextWaited);
+      assert.equal(nextWaited, stopped.finished);
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
@@ -955,20 +984,31 @@ describe("VibeAdapter", () => {
       Effect.gen(function* () {
         const crash = new VibeSessionClosedError({ detail: "The Mistral Vibe server stopped." });
         const unanswered = "Vibe stopped answering. Wait a moment, then send the message again.";
-        for (const { failing = "turn/start", code, cause, reason } of [
+        for (const { failing = "turn/start", code, cause, reason, stopped } of [
           { code: "timeout", reason: unanswered },
           { code: "internal_error", reason: "Vibe did not confirm the turn start" },
           { code: undefined, cause: crash, reason: crash.detail },
           { failing: "session/context/inject", code: "timeout", reason: unanswered },
           { failing: "config/reload", code: "timeout", reason: unanswered },
+          // Stop must not hide that Vibe never confirmed the change to Auto.
+          ...["session/approvalPolicy/update", "session/resume"].map((failing) => ({
+            failing,
+            code: "timeout",
+            cause: undefined,
+            reason: unanswered,
+            stopped: true,
+          })),
         ]) {
           let settings = "";
+          const refuse = refuseAutoUntilReopened("is not available.");
           const { host, fake } = yield* makeFakeVibeHost({
             settings: () => settings,
-            onRequest: ({ method, fake }) => {
+            onRequest: (request) => {
+              const { method, fake } = request;
               if (code === "timeout" && method === "session/stop")
                 return new VibeRpcError({ operation: method, detail: "Timed out", code });
-              if (method !== failing) return;
+              if (method !== failing) return refuse(request);
+              if (stopped) starting.interruptUnsafe();
               const sessionId = fake.sessionId();
               if (method === "turn/start")
                 fake.emitNotification("turn/started", {
@@ -993,7 +1033,10 @@ describe("VibeAdapter", () => {
           });
           const thread = yield* client.ensureThread();
           settings = "edited";
-          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("work"))));
+          const starting = yield* Effect.forkChild(
+            thread.startTurn("work", { runtimePolicy: { runtimeMode: "auto" } }),
+          );
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(starting)));
           assert.deepEqual(fake.requests.at(-1), {
             method: "session/stop",
             params: { sessionId: fake.sessionId() },

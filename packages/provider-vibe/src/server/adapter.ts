@@ -215,6 +215,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       let stopping = false;
       let nextBackgroundOrdinal = 1;
       let currentRuntimeMode: RuntimeMode | undefined;
+      let syncedEventId = Number.NaN;
       let loadedSettings: string | undefined;
       let runtimeChanged = false;
       const children = new Map<
@@ -468,6 +469,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           (!root && asRecord(state.session)?.rootSessionId !== nativeSessionId)
         )
           return;
+        if (root) syncedEventId = Number(state.eventId);
         if (Array.isArray(state.backgroundProcesses)) {
           const running = recordProcesses(sessionId, state.backgroundProcesses);
           for (const [id, process] of processes) {
@@ -976,10 +978,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             return;
           }
         }
+        // The reply that reopens a session already covers the background updates sent before it.
+        const outdated =
+          params.sessionId === nativeSessionId && Number(params.eventId) <= syncedEventId;
         if (method === "session/snapshot") {
           const state = asRecord(params.state);
           const sessionId = asString(params.sessionId);
-          if (state && sessionId) yield* syncBackground(sessionId, state);
+          if (state && sessionId && !outdated) yield* syncBackground(sessionId, state);
           return;
         }
         if (params.sessionId !== nativeSessionId) return;
@@ -988,6 +993,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return;
         }
         if (method === "session/childSessionUpdated") {
+          if (outdated) return;
           yield* trackChild(params.childSession);
           yield* publishWork();
           return;
@@ -1181,6 +1187,14 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           Effect.uninterruptible,
         );
 
+      // Left open, a Vibe that stopped answering would fail every later message too.
+      const abandonUnresponsive = <A, E extends { readonly cause?: unknown }, R>(
+        request: Effect.Effect<A, E, R>,
+      ) =>
+        Effect.tapError(request, ({ cause }) =>
+          isVibeTimeout(cause) ? abandonSession("Vibe stopped answering", cause) : Effect.void,
+        );
+
       yield* Stream.fromQueue(inbox).pipe(
         Stream.runForEach((msg) =>
           eventPermit
@@ -1234,15 +1248,20 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         return result;
       });
 
-      // Vibe finishes a change even after Stop, so the next message must not send its mode sooner.
-      // Reopening a session leaves its sub-agents in their old mode. Only an update changes it.
+      // Vibe finishes a mode change even after Stop, so Stop waits for its answer. Otherwise the
+      // next message could send its own mode first.
+      const updateAccessMode = (sessionId: string, mode: RuntimeMode) =>
+        rpc("session/approvalPolicy/update", {
+          sessionId,
+          approvalPolicy: vibeApprovalPolicyForRuntimeMode(mode),
+        }).pipe(abandonUnresponsive, Effect.uninterruptible);
+
       const changeAccessMode = Effect.fnUntraced(function* (
         sessionId: string,
         runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
         currentRuntimeMode = undefined;
-        const approvalPolicy = vibeApprovalPolicyForRuntimeMode(runtimePolicy.runtimeMode);
-        const update = rpc("session/approvalPolicy/update", { sessionId, approvalPolicy });
+        const update = updateAccessMode(sessionId, runtimePolicy.runtimeMode);
         // Vibe can offer Auto and still refuse it in a session opened in another mode. When the
         // settings or the organization exclude Auto, the text gives that reason instead.
         const refusal = yield* update.pipe(
@@ -1259,7 +1278,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         const { approvalPolicies } = yield* rpc("agents/list", {}).pipe(
           Effect.flatMap(decodeReply(decodePolicies, "Cannot read Vibe access modes")),
         );
-        if (!approvalPolicies.some(({ name }) => name === approvalPolicy)) return yield* refusal;
+        if (!approvalPolicies.some(({ name }) => name === "smart-approve")) return yield* refusal;
         const agentConfig = yield* buildVibeAgentConfig({
           cwd,
           environment,
@@ -1267,18 +1286,22 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           runtimePolicy,
         });
         // Reopening the session in Auto keeps its history and background work. Only the reply
-        // reports work that ended meanwhile, and events sent right after it are more recent.
-        yield* holdEvents;
-        yield* trackSettings(
-          rpc("session/resume", { sessionId, agentConfig }).pipe(
-            Effect.flatMap(decodeReply(decodeSessionOpen, "Unexpected Vibe session reply")),
-            Effect.flatMap(({ state }) =>
-              eventPermit.withPermits(1)(syncBackground(sessionId, state)),
+        // reports work that ended meanwhile, and newer events can be read before it. Sub-agents
+        // stay in their old mode until the update.
+        yield* Effect.gen(function* () {
+          yield* holdEvents;
+          yield* trackSettings(
+            rpc("session/resume", { sessionId, agentConfig }).pipe(
+              Effect.flatMap(decodeReply(decodeSessionOpen, "Unexpected Vibe session reply")),
+              Effect.flatMap(({ state }) =>
+                eventPermit.withPermits(1)(syncBackground(sessionId, state)),
+              ),
             ),
-          ),
-        ).pipe(Effect.ensuring(eventPermit.withPermits(1)(drainEvents)));
-        yield* update;
-      }, Effect.uninterruptible);
+          ).pipe(Effect.ensuring(eventPermit.withPermits(1)(drainEvents)));
+          yield* update;
+        }).pipe(abandonUnresponsive, Effect.uninterruptible);
+        if (loadedSettings === undefined) return yield* userError("changed_while_loading");
+      });
 
       const syncModelAndPolicy = Effect.fnUntraced(function* (
         selection: ModelSelection | undefined,
@@ -1409,7 +1432,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;
-          if (requestedId) yield* changeAccessMode(opened.state.session.id, args.runtimePolicy);
+          // Vibe can still have this session open, with sub-agents in the old mode.
+          if (requestedId) yield* updateAccessMode(requestedId, args.runtimePolicy.runtimeMode);
           yield* verifyRuntime(opened.state.session.id, args.runtimePolicy.runtimeMode);
           if (requestedId) return;
           if (selectionDiffers(modelAlias, reasoningEffort)) {
@@ -1554,14 +1578,6 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* updateSession("ready");
         return thread;
       });
-
-      // Left open, a Vibe that stopped answering would fail every later message too.
-      const abandonUnresponsive = <A, E extends { readonly cause?: unknown }, R>(
-        request: Effect.Effect<A, E, R>,
-      ) =>
-        Effect.tapError(request, ({ cause }) =>
-          isVibeTimeout(cause) ? abandonSession("Vibe stopped answering", cause) : Effect.void,
-        );
 
       const ensureOpen = (...args: Parameters<typeof loadThread>) =>
         Effect.acquireUseRelease(
