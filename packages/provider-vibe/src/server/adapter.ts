@@ -1429,6 +1429,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         thread = undefined;
         injectedInstructions = [];
         currentRuntimeMode = undefined;
+        syncedEventId = Number.NaN;
         yield* Effect.gen(function* () {
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;

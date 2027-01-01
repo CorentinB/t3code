@@ -149,7 +149,7 @@ describe("VibeAdapter", () => {
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
-  // What Vibe 3.2.9 does when its settings set smart_approve_available to false.
+  // What Vibe 3.2.9 does when only default_approval_policy offers Auto.
   const refuseAutoUntilReopened = (reason: string) => {
     let reopened = false;
     return ({ method, params }: { method: string; params: Record<string, unknown> }) => {
