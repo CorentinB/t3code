@@ -5,6 +5,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -123,22 +124,13 @@ export function describeRpcError(
   return protocolError(`Mistral Vibe RPC '${method}' failed`, cause);
 }
 
-export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(function* (input: {
-  readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
+export const buildVibeImageBlocks = Effect.fn("VibeOps.buildImageBlocks")(function* (input: {
+  readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly providerHost: ProviderHost.ProviderHost["Service"];
   readonly fileSystem: FileSystem.FileSystem;
 }) {
   const blocks: Array<Record<string, unknown>> = [];
-  const userText = yield* providerMessageTextWithAttachmentPaths({
-    text: input.message.text,
-    attachments: input.message.attachments,
-    resolveAttachmentPath: input.providerHost.resolveAttachmentPath,
-    resolveExtractedTextPath: input.providerHost.resolveExtractedTextPath,
-  });
-  if (userText.trim().length > 0 || input.message.attachments.length === 0) {
-    blocks.push({ type: "text", text: userText });
-  }
-  for (const attachment of input.message.attachments) {
+  for (const attachment of input.attachments) {
     if (!isProviderNativeImageAttachment(attachment)) continue;
     const resolvedPath = input.providerHost.resolveAttachmentPath(attachment);
     const unreadable = (cause?: unknown) =>
@@ -159,8 +151,23 @@ export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(fu
       },
     });
   }
-  if (blocks.length === 0) blocks.push({ type: "text", text: "" });
   return blocks;
+});
+
+export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(function* (input: {
+  readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
+  readonly providerHost: ProviderHost.ProviderHost["Service"];
+  readonly fileSystem: FileSystem.FileSystem;
+}) {
+  const { attachments } = input.message;
+  // Names every attachment, so the text is never empty when there is one.
+  const text = yield* providerMessageTextWithAttachmentPaths({
+    text: input.message.text,
+    attachments,
+    resolveAttachmentPath: input.providerHost.resolveAttachmentPath,
+    resolveExtractedTextPath: input.providerHost.resolveExtractedTextPath,
+  });
+  return [{ type: "text", text }, ...(yield* buildVibeImageBlocks({ ...input, attachments }))];
 });
 
 // What Vibe's MCP client passes on to a command server; it keeps the rest to itself.

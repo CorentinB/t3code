@@ -31,8 +31,7 @@ import { VibeSettings } from "../settings.ts";
 import { makeVibeAdapter } from "./adapter.ts";
 import { makeVibeHost } from "./stdioHost.ts";
 import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
-import { TextGenerationError } from "@t3tools/contracts/git";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
+import { makeVibeTextGeneration } from "./textGeneration.ts";
 import { vibeUsageReader } from "./usage.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("vibe");
@@ -147,25 +146,7 @@ export const VibeDriver: ProviderDriver<
       enabled,
       snapshot: { ...snapshot, refreshUsage: () => Effect.void },
       orchestrationAdapter,
-      textGeneration: unsupportedTextGeneration,
+      textGeneration: yield* makeVibeTextGeneration(stdioHost),
     } satisfies ProviderInstance;
   }),
 };
-
-const unsupportedTextGeneration: ProviderTextGeneration = (() => {
-  const unsupported = (operation: string) =>
-    Effect.fail(
-      new TextGenerationError({
-        operation,
-        detail: "Mistral Vibe does not provide application text generation.",
-      }),
-    );
-  return {
-    generateCommitMessage: () => unsupported("generateCommitMessage"),
-    generatePrContent: () => unsupported("generatePrContent"),
-    generateBranchName: () => unsupported("generateBranchName"),
-    generateThreadTitle: () => unsupported("generateThreadTitle"),
-    generateReviewGuide: () => unsupported("generateReviewGuide"),
-    generateTranscriptionPostProcessing: () => unsupported("generateTranscriptionPostProcessing"),
-  };
-})();
