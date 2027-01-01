@@ -557,9 +557,10 @@ export function toVibeUserInputCallbackOutput(
   };
 }
 
-export function isVibeUsageLimitError(error: VibePublicError | undefined | null): boolean {
+/** Whether Vibe ran out of allowance or only hit a passing rate limit. */
+export function vibeLimitKind(error: VibePublicError | undefined | null) {
   // Vibe can send its model runtime's own code, such as "model_billing_denied".
   const status = asRecord(error?.details)?.httpStatus;
-  if (status === 402 || status === 429) return true;
-  return error?.code === "rate_limit" || error?.code === "usage_limit";
+  if (status === 402 || error?.code === "usage_limit") return "usage";
+  return status === 429 || error?.code === "rate_limit" ? "rate" : undefined;
 }

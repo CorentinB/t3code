@@ -13,6 +13,7 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  isCaptainSession,
   type McpProviderSessionConfig,
   withCommandsOnFirstUse,
 } from "@t3tools/provider-core/server/mcpSession";
@@ -225,6 +226,8 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
     cwd: input.cwd,
     // Vibe can start turns or compact outside T3's run, blocking the next prompt.
     disabledTools: ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
+    // A captain only coordinates. Vibe names T3's own tools t3_code_*.
+    ...(isCaptainSession(mcpSession) ? { enabledTools: ["t3_code*"] } : {}),
     ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
     ...(extraRoots.length > 0 ? { accessRoots: extraRoots } : {}),
     approvalPolicy,

@@ -383,7 +383,8 @@ describe("Vibe replay fixtures", () => {
           const thread = projection.providerThreads[0]!;
           assert.equal(thread.nativeConversationHeadRef?.nativeId, "vibe-test-turn-1");
           assert.deepEqual(thread.pendingBackgroundTasks, []);
-          assert.equal(projection.subagents[0]?.status, "cancelled");
+          // T3 records the Stop itself, sometimes before Vibe confirms it.
+          assert.include(["interrupted", "cancelled"], projection.subagents[0]?.status);
         },
       },
     });

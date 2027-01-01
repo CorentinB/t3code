@@ -28,7 +28,10 @@ import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { withAgentDeviceEnvironment } from "@t3tools/provider-core/server/mcpSession";
+import {
+  isCaptainSession,
+  withAgentDeviceEnvironment,
+} from "@t3tools/provider-core/server/mcpSession";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -54,11 +57,11 @@ import {
   asRecord,
   asString,
   decodePolicies,
-  isVibeUsageLimitError,
   toVibeApprovalCallbackOutput,
   toVibeUserInputCallbackOutput,
   vibeApprovalPolicyForRuntimeMode,
   vibeCompactionStatus,
+  vibeLimitKind,
   VibeCallbackCallParams,
   VibeHistoryEntryAddedParams,
   VibeHistoryEntryUpdatedParams,
@@ -718,7 +721,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         status: "completed" | "cancelled" | "interrupted" | "failed",
         detail?: string,
         disposition: "reusable" | "broken" = "reusable",
-        usageLimited = false,
+        limit?: ReturnType<typeof vibeLimitKind>,
       ) {
         if (active !== turn) return;
         const completedAt = yield* DateTime.now;
@@ -794,7 +797,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             class:
               disposition === "broken"
                 ? "transport_error"
-                : usageLimited
+                : limit === "usage"
                   ? "usage_limit"
                   : "provider_error",
             message: detail ?? "Mistral Vibe turn failed.",
@@ -809,6 +812,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             failureItemOrdinal: turn.nextOrdinal++,
             status: "failed",
             failure,
+            ...(limit === "rate" ? { rateLimited: true } : {}),
             ...(childTurnsContinue ? { childTurnsContinue: true } : {}),
             threadDisposition: disposition,
           });
@@ -852,7 +856,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           "failed",
           result.error?.message,
           "reusable",
-          isVibeUsageLimitError(result.error),
+          vibeLimitKind(result.error),
         );
       };
 
@@ -1062,11 +1066,9 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             message: parsed.value.detail,
             quotedFrom: vibeQuoteSource(parsed.value.detail),
             class:
-              parsed.value.category === "rate_limited"
-                ? "usage_limit"
-                : parsed.value.category === "unknown"
-                  ? "provider_error"
-                  : "transport_error",
+              parsed.value.category === "rate_limited" || parsed.value.category === "unknown"
+                ? "provider_error"
+                : "transport_error",
             retryable: true,
           });
           const retry: OrchestrationV2ProviderRetry = {
@@ -1100,6 +1102,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               startedAt: time,
               updatedAt: time,
             }),
+            ...(parsed.value.category === "rate_limited" ? { rateLimited: true } : {}),
           });
           return;
         }
@@ -1686,7 +1689,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         }
         yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy);
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-        const hasT3Mcp = mcpSession !== undefined;
+        const captain = isCaptainSession(mcpSession);
+        const hasT3Mcp = mcpSession !== undefined && !captain;
         // Compared one by one, so a model change does not repeat the long tool guidance.
         const instructions = [
           buildRuntimeInstructions({
@@ -1695,6 +1699,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             model: session.model ?? undefined,
             reasoningEffort: currentReasoningEffort,
             runtimePolicy: turnInput.runtimePolicy,
+            pullRequestLinking: !captain,
           }),
           t3OrchestrationSystemPrompt(
             hasT3Mcp,

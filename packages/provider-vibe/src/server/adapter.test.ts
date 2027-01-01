@@ -262,6 +262,7 @@ describe("VibeAdapter", () => {
         [{ rejectReason: "policy refused output" }, "policy refused output"],
         [{ stopReason: "length" }, "truncated"],
         [{ stopReason: "limit" }, "limit"],
+        [{ status: "failed", error: { message: "Slow down", code: "rate_limit" } }, "Slow down"],
       ] as const) {
         const { host } = yield* makeFakeVibeHost({
           onTurnStart: ({ turnId, fake }) => {
@@ -286,6 +287,7 @@ describe("VibeAdapter", () => {
           client.session.providerSession.lastError,
         );
         assert.equal(lastErrorClass, "provider_error");
+        assert.equal("rateLimited" in terminal, "error" in reason);
       }
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -1297,6 +1299,34 @@ describe("VibeAdapter", () => {
         }
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("leaves a captain only T3's tools and its own brief", () =>
+    Effect.gen(function* () {
+      const { host, fake } = yield* makeFakeVibeHost();
+      const instanceId = ProviderInstanceId.make("vibe");
+      const threadId = ThreadId.make("captain");
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        threadId,
+        providerSessionId: "captain",
+        providerInstanceId: instanceId,
+        environmentId: EnvironmentId.make("test"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer synthetic",
+        browserToolsAvailable: false,
+        capabilities: new Set(["captain"]),
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId, host });
+      const client = yield* AdapterHarness.open(adapter, { threadId, model: "test-model" });
+      yield* (yield* client.ensureThread()).turn("hello");
+
+      const sent = (method: string) => fake.requests.find((r) => r.method === method)?.params;
+      assert.deepInclude(sent("session/start")?.agentConfig, { enabledTools: ["t3_code*"] });
+      const instructions = JSON.stringify(sent("session/context/inject"));
+      assert.include(instructions, "Mistral Vibe");
+      assert.notInclude(instructions, "## T3 Code orchestration");
+      assert.notInclude(instructions, "pull_request_linking");
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
