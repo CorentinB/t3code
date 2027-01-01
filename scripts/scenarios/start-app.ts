@@ -39,6 +39,7 @@ const REAL_PROVIDERS = [
   "pi",
   "opencode",
   "antigravity",
+  "vibe",
 ];
 
 /** Captures must not depend on, or show, the machine that made them. */

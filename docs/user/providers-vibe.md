@@ -31,6 +31,6 @@ If a subagent finishes after the reply, its result appears in the thread. Send a
 
 Copying a thread starts a new Vibe session with the conversation context. Run **Restart agent session** from the command palette to pick up changes to MCP servers. Vibe can compact context automatically. Native goals and manual compaction are unavailable.
 
-Vibe can write thread titles, branch names, commit messages and pull request descriptions. Choose it in **Settings → Threads → [Text generation model](./text-generation.md)**. Each request starts a short Vibe session that runs no tools and stays out of your history and Usage. Your Vibe hooks still run for it. Review guides need another provider.
+Vibe can write thread titles, branch names, commit messages and pull request descriptions, and clean up voice transcripts. Choose it in **Settings → Threads → [Text generation model](./text-generation.md)**. Each request starts a short Vibe session that stays out of your history and Usage. It cannot open your files, run commands or use your skills. Your Vibe hooks still run for it. Review guides need another provider.
 
 Turn on **Show in [Usage](./usage.md)** to include this environment. Each session counts once, on the day of its last update.

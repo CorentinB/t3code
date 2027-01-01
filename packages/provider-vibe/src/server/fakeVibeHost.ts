@@ -35,6 +35,8 @@ export interface FakeVibeChannelControls {
     method: string,
     params: Record<string, unknown>,
   ) => void;
+  /** Adds an assistant message without ending its turn. */
+  readonly emitMessage: (turnId: string, text: string) => void;
   readonly emitTextTurn: (turnId: string, text: string) => void;
   readonly disconnect: (reason?: string) => Effect.Effect<void>;
   readonly isClosed: () => boolean;
@@ -109,7 +111,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       }
     };
 
-    const emitTextTurn = (turnId: string, text: string) => {
+    const emitMessage = (turnId: string, text: string) => {
       const entryId = `${prefix}-msg-${nextEntry++}`;
       const ts = syntheticTimestamp++;
       const entry = {
@@ -131,6 +133,10 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
         turnId,
         entry,
       });
+    };
+
+    const emitTextTurn = (turnId: string, text: string) => {
+      emitMessage(turnId, text);
       emitNotification("turn/completed", {
         sessionId: currentSessionId,
         turn: {
@@ -153,6 +159,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       sessionId: () => currentSessionId,
       emitNotification,
       sendServerRequest,
+      emitMessage,
       emitTextTurn,
       disconnect: (reason = "Fake Vibe transport crashed") => dispatchClose(reason),
       isClosed: () => closed,

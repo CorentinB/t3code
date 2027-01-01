@@ -3,6 +3,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -13,7 +14,7 @@ import { extractMessageText, VibeTurnCompletedParams, type VibePublicTurn } from
 import { buildVibeImageBlocks, decodeSessionOpen } from "./sessionOperations.ts";
 import type { VibeHost, VibeSessionClosedError } from "./stdioHost.ts";
 
-const TIMEOUT = "3 minutes";
+const TIMEOUT = Duration.minutes(3);
 
 const isTextGenerationError = Schema.is(TextGenerationError);
 const decodeTurnCompleted = Schema.decodeUnknownOption(VibeTurnCompletedParams);
@@ -32,7 +33,11 @@ export const makeVibeTextGeneration = Effect.fn("makeVibeTextGeneration")(functi
         providerHost,
         fileSystem,
       });
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-vibe-text-" });
+      // Cleanup can fail: an organization can force session logging, which adds read-only folders.
+      const cwd = yield* Effect.acquireRelease(
+        fileSystem.makeTempDirectory({ prefix: "t3-vibe-text-" }),
+        (path) => Effect.ignore(fileSystem.remove(path, { recursive: true })),
+      );
       const channel = yield* host.openChannel({
         environment: {
           ...host.environment,
@@ -42,6 +47,11 @@ export const makeVibeTextGeneration = Effect.fn("makeVibeTextGeneration")(functi
           VIBE_SESSION_LOGGING__SAVE_DIR: cwd,
           VIBE_ENABLE_MCP: "false",
           VIBE_ENABLE_CONNECTORS: "false",
+          // disabledTools does not cover these two, which run_typescript can still reach.
+          VIBE_ENABLE_SUBAGENTS: "false",
+          VIBE_ENABLE_BACKGROUND_PROCESSES: "false",
+          // A commit that mentions "/review" would otherwise load the user's review skill.
+          VIBE_DISABLED_SKILLS: '["*"]',
         },
       });
       const completed = yield* Deferred.make<VibePublicTurn, VibeSessionClosedError>();
@@ -57,12 +67,13 @@ export const makeVibeTextGeneration = Effect.fn("makeVibeTextGeneration")(functi
       const { state } = yield* channel
         .request("session/start", {
           agentConfig: {
+            // The user's default agent can replace the selected model and add instructions.
+            agent: "default",
             cwd,
             approvalPolicy: "ask",
-            // Vibe still offers some tools to the model, but refuses every call.
+            // Vibe still lists files, commands and skills to the model, but refuses to run them.
             disabledTools: ["*"],
             headless: true,
-            todoPlan: false,
           },
           ...(model && model !== "default" ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -70,19 +81,23 @@ export const makeVibeTextGeneration = Effect.fn("makeVibeTextGeneration")(functi
         })
         .pipe(Effect.flatMap(decodeSessionOpen));
       const sessionId = state.session.id;
+      // Vibe describes images and runs hooks before it replies to this request.
       const turn = yield* channel
-        .request("turn/start", {
-          sessionId,
-          message: [{ type: "text", text: request.prompt }, ...images],
-        })
+        .request(
+          "turn/start",
+          { sessionId, message: [{ type: "text", text: request.prompt }, ...images] },
+          Duration.toMillis(TIMEOUT),
+        )
         .pipe(
           Effect.andThen(Deferred.await(completed)),
           TextGenerationOperations.timeoutResponse(request),
         );
-      if (turn.status !== "completed") {
+      // A turn that a Vibe hook refused still ends as completed.
+      const refusal = turn.skipReason ?? turn.rejectReason;
+      if (turn.status !== "completed" || refusal != null) {
         return yield* new TextGenerationError({
           operation,
-          detail: turn.error?.message ?? "Mistral Vibe stopped before it answered.",
+          detail: turn.error?.message || refusal || "Mistral Vibe stopped before it answered.",
         });
       }
       // turn/completed carries the answer only in some Vibe runtimes.
