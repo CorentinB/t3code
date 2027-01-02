@@ -204,7 +204,13 @@ describe("UsageAggregator", () => {
       rateModel: () => "claude-fable",
     });
     aggregator.add(record());
-    aggregator.add(record({ model: "example-preview", rateModel: "example-preview-high" }));
+    aggregator.add(
+      record({
+        model: "example-preview",
+        rateModel: "example-preview-high",
+        modelPrices: { inputCostPerMillionTokens: 25, outputCostPerMillionTokens: 50 },
+      }),
+    );
     const result = aggregator.finish();
 
     expect(result.buckets).toHaveLength(1);

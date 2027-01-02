@@ -1,7 +1,9 @@
 import { mcpServerVariableRecord } from "@t3tools/contracts/agentTools";
-import type {
-  OrchestrationV2ProviderThread,
-  OrchestrationV2RuntimeRequest,
+import {
+  isCompactionCommandMessage,
+  parseGoalCommand,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -386,19 +388,29 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   sessionId: string,
   args: ProviderAdapter.ProviderAdapterRollbackThreadInput,
 ) {
-  const history = yield* readVibeHistory(rpc, sessionId);
   const target = args.target;
-  const kept = target.type === "provider_turn" ? target.providerTurn : undefined;
-  const keptId = kept?.nativeTurnRef?.nativeId;
-  const index = kept ? history.findIndex((e) => e.turnId === keptId && isPrompt(e)) : -1;
+  // Injected handoffs are invisible in public history. An in-place cut at the first public
+  // message would leave that entire prefix in the model's context.
+  if (target.type === "thread_start") return null;
+  const history = yield* readVibeHistory(rpc, sessionId);
+  const kept = target.providerTurn;
+  const keptId = kept.nativeTurnRef?.nativeId;
   if (
-    kept &&
-    (kept.providerThreadId !== args.providerThread.id ||
-      kept.nativeTurnRef?.strength !== "strong" ||
-      !asString(kept.nativeTurnRef.nativeId))
+    kept.nativeTurnRef === null &&
+    kept.providerThreadId === args.providerThread.id &&
+    args.providerThreadTurns.some((t) => t.id === kept.id && t.nativeTurnRef === null) &&
+    target.message &&
+    (isCompactionCommandMessage(target.message) || parseGoalCommand(target.message, "vibe"))
+  )
+    return null;
+  const index = history.findIndex((e) => e.turnId === keptId && isPrompt(e));
+  if (
+    kept.providerThreadId !== args.providerThread.id ||
+    kept.nativeTurnRef?.strength !== "strong" ||
+    !asString(kept.nativeTurnRef.nativeId)
   )
     return yield* protocolError("Could not identify the Vibe turn to keep");
-  if (kept && index < 0) {
+  if (index < 0) {
     // Earlier turns may now exist only in the history T3 handed to this session.
     if (
       target.appRunOrdinal <= (args.providerThread.lastRunOrdinal ?? 0) &&
@@ -408,20 +420,38 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
     return yield* protocolError("Missing Vibe turn to keep");
   }
   // Never reuse a summary that can describe discarded messages, even if the cut is at the tip.
-  if (history.some((entry, i) => i > index && vibeCompactionStatus(entry) === "completed"))
+  if (
+    history.some(
+      (entry, i) =>
+        i > index &&
+        (vibeCompactionStatus(entry) === "completed" ||
+          (entry.type === "notice" && asRecord(entry.detail)?.kind === "goal")),
+    )
+  )
     return null;
   const dropIndex = history.findIndex(
     (e, i) =>
       i > index &&
-      !(!kept && args.providerThread.forkedFrom && e.turnId == null && e.source === "harness") &&
       ((e.type === "message" && (e.role === "user" || e.role === "assistant")) ||
         (e.turnId && (e.type === "reasoning" || e.type === "effect" || e.type === "callback"))) &&
-      (!kept || e.turnId !== keptId),
+      e.turnId !== keptId,
   );
   // T3 may retry after Vibe rewound successfully but file restoration failed.
-  if (dropIndex < 0) return history;
+  if (dropIndex < 0) return { history };
   const drop = history[dropIndex];
-  if (!drop || !isPrompt(drop)) return yield* protocolError("Missing Vibe turn boundary");
+  if (!drop || !isPrompt(drop)) {
+    // Vibe's goal continuations have no public user entry to cut at.
+    if (
+      args.providerThreadTurns.some(
+        (t) =>
+          t.providerThreadId === args.providerThread.id &&
+          t.ordinal > kept.ordinal &&
+          t.nativeTurnRef?.nativeId === drop?.turnId,
+      )
+    )
+      return null;
+    return yield* protocolError("Missing Vibe turn boundary");
+  }
   const entryId = asString(drop.id);
   if (
     !entryId ||
@@ -443,7 +473,7 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   }).pipe(Effect.flatMap(decodeReply(decodeSessionOpen, "Could not rewind the Vibe session")));
   if (state.session.id !== sessionId || state.history?.some((e) => e.id === entryId))
     return yield* protocolError("Vibe did not confirm the requested rewind");
-  return history.slice(0, dropIndex);
+  return { history: history.slice(0, dropIndex), goal: state.session.goal ?? null };
 });
 
 export function vibeThreadSnapshot(input: {

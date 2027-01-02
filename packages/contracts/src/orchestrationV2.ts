@@ -896,8 +896,8 @@ export function parseGoalCommand(
   const match = /^\/goal(?:\s+([\s\S]*))?$/u.exec(message.text.trim());
   if (match === null) return null;
   const argument = (match[1] ?? "").trim();
-  // Grok Build documents `/goal status` as another way to show the goal.
-  if (driver === "cursor" && argument.toLowerCase() === "status") return { type: "show" };
+  if ((driver === "cursor" || driver === "vibe") && argument.toLowerCase() === "status")
+    return { type: "show" };
   switch (argument.toLowerCase()) {
     case "":
     case "edit":
@@ -1502,8 +1502,8 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
-  /** A native rollback could not preserve the retained conversation. Rebuild it on the next send. */
-  replayAfterRollback: Schema.optional(Schema.Literal(true)),
+  /** The old native session can no longer serve the retained conversation. Replay on the next send. */
+  needsHistoryReplay: Schema.optional(Schema.Literal(true)),
   cursorStoreCwd: Schema.optional(TrimmedNonEmptyString),
   modelSelection: Schema.optional(ModelSelection),
   title: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),

@@ -11959,9 +11959,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           session.id === sourceProviderThread?.providerSessionId &&
           session.providerInstanceId === modelSelection.instanceId,
       )?.capabilities ?? capabilities;
-    // Without truncation, rolling back a later run swaps in an empty native session.
+    // A copy from before a session replacement must use the earlier run's saved history.
+    const sourceNativeId = sourceProjection?.attempts.find(
+      (attempt) => attempt.id === sourceProviderTurn?.runAttemptId,
+    )?.nativeThreadId;
     const sourceSessionLostForkHistory =
-      !forkCapabilities.checkpointing.providerCanRollbackConversation &&
+      (!forkCapabilities.checkpointing.providerCanRollbackConversation ||
+        (sourceNativeId != null &&
+          sourceNativeId !== sourceProviderThread?.nativeThreadRef?.nativeId)) &&
       sourceRunsAfterFork.some((run) => run.status === "rolled_back");
     const forkExecution =
       pendingForkTransfer === undefined || sourceRun === null

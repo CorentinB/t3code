@@ -2314,8 +2314,9 @@ export const make = Effect.gen(function* () {
 
     // The models priced below, as UsageAggregator resolves them: an alias replaces rateModel.
     const rateModels = new Set<string>();
-    const addRateModel = (rawModel: string, rateModel: string | undefined) => {
+    const addRateModel = (rawModel: string, rateModel: string | undefined, priced = false) => {
       const alias = modelAliases.get(rawModel);
+      if (priced && alias === undefined) return;
       const model = alias ?? rawModel;
       if (priceOverrides.has(model.trim())) return;
       rateModels.add(alias === undefined ? (rateModel ?? model) : model);
@@ -2337,12 +2338,13 @@ export const make = Effect.gen(function* () {
           }
           for (const record of file.records) {
             if (record.dedupeKey !== null || inWindow(record.timestampMs)) {
-              addRateModel(record.model, record.rateModel);
+              addRateModel(record.model, record.rateModel, record.modelPrices !== undefined);
             }
           }
           continue;
         }
-        for (const record of file.records) addRateModel(record.model, record.rateModel);
+        for (const record of file.records)
+          addRateModel(record.model, record.rateModel, record.modelPrices !== undefined);
       }
     }
     // Capture fileCacheVersion before refreshForUnlistedModels or resolveServiceTiers can yield

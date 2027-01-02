@@ -4,6 +4,8 @@ import { UsageModelPriceOverride } from "@t3tools/contracts/settings";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Semaphore from "effect/Semaphore";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -45,21 +47,41 @@ function rates(input: unknown, output: unknown, cache: unknown) {
   };
 }
 
-// Vibe reports the active model's rates even for a summary made with another model.
-function compactionModel(config: unknown, active: string) {
+type Model = { name: string; alias: string; modelPrices?: UsageModelPriceOverride };
+type Stats = (typeof VibeStatsUpdatedParams.Type)["stats"];
+
+function prices(stats: Stats) {
+  return rates(
+    stats.inputPricePerMillion,
+    stats.outputPricePerMillion,
+    stats.cachedInputPricePerMillion,
+  );
+}
+
+const pending = new Map<string, Set<Fiber.Fiber<void>>>();
+export const awaitVibeUsage = (stateDir: string) =>
+  Effect.suspend(() => Fiber.awaitAll([...(pending.get(stateDir) ?? [])]).pipe(Effect.asVoid));
+
+// The active agent's stats carry its own rates even when a different model wrote the summary.
+function configuredModel(config: unknown, active: Model, child?: string) {
   const c = asRecord(asRecord(config)?.config);
-  if (!c) return { model: "Vibe (unattributed)" };
-  const summary = asRecord(c.compaction_model);
-  const name = asString(summary?.name);
-  if (!summary || !name || name === active) return;
+  if (!c) return { model: child ?? "unknown" };
   const models = Array.isArray(c.models)
     ? c.models.map(asRecord)
-    : Object.values(asRecord(c.models) ?? {}).map(asRecord);
-  const current = models.find((m) => m?.name === active || m?.alias === c.active_model);
-  if (current && summary.provider !== current.provider) return;
+    : Object.entries(asRecord(c.models) ?? {}).map(
+        ([alias, raw]) => ({ alias, ...asRecord(raw) }) as Record<string, unknown>,
+      );
+  const current = models.find((m) => m?.alias === active.alias);
+  const target = child
+    ? (models.find((m) => m?.alias === child) ??
+      models.find((m) => m?.display_name === child || m?.name === child))
+    : asRecord(c.compaction_model);
+  const name = asString(target?.name);
+  if (!target || !name) return child ? { model: child } : undefined;
+  if (!child && current && target.provider !== current.provider) return;
   return {
     model: name,
-    ...rates(summary.input_price, summary.output_price, summary.cached_input_price),
+    ...rates(target.input_price, target.output_price, target.cached_input_price),
   };
 }
 
@@ -71,65 +93,57 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const dir = path.join(yield* resolveVibeHome(environment), "logs", "session", "unified");
-  const directory = receiptDirectory(path, host.paths.stateDir, dir);
+  const { stateDir } = host.paths;
+  const directory = receiptDirectory(path, stateDir, dir);
+  const lock = yield* Semaphore.make(1);
+  const allowed = host.settings.get.pipe(
+    Effect.map((settings) => settings.providerInstances[instanceId]?.usageAccess === "allowed"),
+    Effect.orElseSucceed(() => false),
+  );
+  let ready = false;
   return () => {
     let through = 0;
-    let model: string | undefined;
+    let selected: Model | undefined;
+    let bound: Model | undefined;
     let summarizing = false;
-    const record = Effect.fnUntraced(
-      function* (event: typeof VibeStatsUpdatedParams.Type, rpc: RpcCaller) {
-        const { sessionId, stats, emittedAt } = event;
-        const {
-          sessionPromptTokens,
-          sessionCompletionTokens,
-          lastTurnPromptTokens: input,
-          lastTurnCompletionTokens: output,
-          lastTurnCachedTokens: cached,
-        } = stats;
-        if (sessionPromptTokens == null || sessionCompletionTokens == null) return;
-        const next = sessionPromptTokens + sessionCompletionTokens;
-        if (next <= through) return;
-        const previous = through;
-        through = next;
-        const compacted = summarizing;
-        summarizing = false;
-        // Stats repeats the last charge on unrelated updates. Only record a matching increment.
-        if (
-          input == null ||
-          output == null ||
-          cached == null ||
-          !model ||
-          !emittedAt ||
-          input + output !== next - previous ||
-          cached > input
-        )
-          return;
-        const settings = yield* host.settings.get;
-        if (settings.providerInstances[instanceId]?.usageAccess !== "allowed") return;
-        const summary = compacted
-          ? compactionModel(
-              yield* rpc("config/effective/read", { sessionId }, 2_000).pipe(
+    let rootId = "";
+    const children = new Map<
+      string,
+      { input: number; cached: number; output: number; model: Model }
+    >();
+
+    const save = Effect.fnUntraced(function* (
+      sessionId: string,
+      call: Omit<typeof Receipt.Type, "model" | "modelPrices">,
+      model: Model,
+      rpc: RpcCaller,
+      lookup?: "compaction" | "child",
+    ) {
+      // Granting access after a call must not authorize it retroactively.
+      if (!(yield* allowed)) return;
+      const session = rootId;
+      const write = Effect.gen(function* () {
+        const configured = lookup
+          ? configuredModel(
+              yield* rpc("config/effective/read", { sessionId: session }, 2_000).pipe(
                 Effect.orElseSucceed(() => undefined),
               ),
               model,
+              lookup === "child" ? model.name : undefined,
             )
           : undefined;
         const receipt = {
-          through: next,
-          timestampMs: emittedAt,
-          input,
-          cached,
-          output,
-          ...(summary ?? {
-            model,
-            ...rates(
-              stats.inputPricePerMillion,
-              stats.outputPricePerMillion,
-              stats.cachedInputPricePerMillion,
-            ),
+          ...call,
+          ...(configured ?? {
+            model: model.name,
+            ...(model.modelPrices ? { modelPrices: model.modelPrices } : {}),
           }),
         };
-        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+        if (!(yield* allowed)) return;
+        if (!ready) {
+          yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+          ready = true;
+        }
         yield* fs.writeFileString(
           path.join(directory, receiptName(sessionId)),
           (yield* encode(receipt)) + "\n",
@@ -138,19 +152,118 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
             mode: 0o600,
           },
         );
-      },
-      Effect.catch(() => Effect.logWarning("Could not save Vibe model usage")),
-    );
+      }).pipe(
+        lock.withPermit,
+        Effect.catch(() => Effect.logWarning("Could not save Vibe model usage")),
+      );
+      // Keep config reads and disk writes off the notification path. Usage reads drain them.
+      const writes = pending.get(stateDir) ?? new Set<Fiber.Fiber<void>>();
+      pending.set(stateDir, writes);
+      const fiber = yield* Effect.forkDetach(write);
+      writes.add(fiber);
+      fiber.addObserver(() => {
+        writes.delete(fiber);
+        if (!writes.size && pending.get(stateDir) === writes) pending.delete(stateDir);
+      });
+    });
+
+    const record = Effect.fnUntraced(function* (
+      event: typeof VibeStatsUpdatedParams.Type,
+      rpc: RpcCaller,
+    ) {
+      const { sessionId, stats, emittedAt } = event;
+      const {
+        sessionPromptTokens,
+        sessionCompletionTokens,
+        lastTurnPromptTokens: input,
+        lastTurnCompletionTokens: output,
+        lastTurnCachedTokens: cached,
+      } = stats;
+      const model = bound ?? selected;
+      if (model && !model.modelPrices) Object.assign(model, prices(stats));
+      if (sessionPromptTokens == null || sessionCompletionTokens == null) return;
+      const next = sessionPromptTokens + sessionCompletionTokens;
+      if (next <= through) return;
+      const previous = through;
+      through = next;
+      const compacted = summarizing;
+      summarizing = false;
+      // Stats repeats the last charge on unrelated updates. Only record a matching increment.
+      if (
+        input == null ||
+        output == null ||
+        cached == null ||
+        !model ||
+        !emittedAt ||
+        input + output !== next - previous
+      )
+        return;
+      yield* save(
+        sessionId,
+        { through: next, timestampMs: emittedAt, input, cached: Math.min(cached, input), output },
+        model,
+        rpc,
+        compacted ? "compaction" : undefined,
+      );
+    });
+
+    const child = Effect.fnUntraced(function* (raw: unknown, rpc: RpcCaller, initial = false) {
+      const item = asRecord(raw);
+      const id = asString(item?.id);
+      const usage = asRecord(item?.tokenUsage);
+      const timestampMs = item?.updatedAt;
+      if (!id || !usage || typeof timestampMs !== "number") return;
+      const { inputTokens: input, outputTokens: output, cachedInputTokens = 0 } = usage;
+      if (
+        typeof input !== "number" ||
+        typeof output !== "number" ||
+        typeof cachedInputTokens !== "number"
+      )
+        return;
+      const cached = Math.min(input, cachedInputTokens);
+      const previous = children.get(id);
+      const name = asString(asRecord(item?.model)?.displayName);
+      const model = previous?.model ?? (name ? { name, alias: name } : (bound ?? selected));
+      if (!model || (previous && input + output <= previous.input + previous.output)) return;
+      children.set(id, { input, cached, output, model });
+      if (initial || input + output === 0) return;
+      yield* save(
+        id,
+        {
+          through: input + output,
+          timestampMs,
+          input: input - (previous?.input ?? 0),
+          cached: cached - (previous?.cached ?? 0),
+          output: output - (previous?.output ?? 0),
+        },
+        model,
+        rpc,
+        name ? "child" : undefined,
+      );
+    });
     return {
       record,
+      child,
       open: (session: VibePublicSession) => {
+        rootId = session.id;
         const usage = session.tokenUsage;
         through = usage ? usage.inputTokens + usage.outputTokens : 0;
-        model = undefined;
+        selected = session.model ? { name: session.model, alias: session.model } : undefined;
+        bound = undefined;
+        summarizing = false;
+        children.clear();
+      },
+      select: (alias: string, name: string, stats?: Stats) => {
+        selected = { name, alias, ...(stats ? prices(stats) : {}) };
+      },
+      start: () => {
+        // Vibe can reprice its projected runtime immediately while a model change is pending.
+        bound = selected && { ...selected };
         summarizing = false;
       },
-      select: (name: string) => {
-        model = name;
+      end: () => {
+        bound = undefined;
+        summarizing = false;
       },
       compaction: (pending: boolean) => {
         summarizing = pending;
@@ -206,8 +319,8 @@ export function splitVibeUsage(
   }
   if (!records.length) return [summary];
   if (totalTokens(remaining) > 0) {
-    const model = "Vibe (unattributed)";
-    records.push({ ...summary, model, rateModel: model, totals: remaining });
+    const model = "unknown";
+    records.push({ ...summary, model, rateModel: "<synthetic>", totals: remaining });
   }
   return records;
 }

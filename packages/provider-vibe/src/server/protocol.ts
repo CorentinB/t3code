@@ -93,6 +93,7 @@ export const VibePublicTurn = Schema.Struct({
 export type VibePublicTurn = typeof VibePublicTurn.Type;
 
 export const VibePublicSession = Schema.Struct({
+  model: Schema.optional(Schema.NullOr(Schema.String)),
   cwd: Schema.optional(Schema.NullOr(Schema.String)),
   tokenUsage: Schema.optional(
     Schema.NullOr(

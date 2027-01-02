@@ -17,7 +17,7 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import type { VibeSettings } from "../settings.ts";
 import { resolveVibeHome } from "./settingsFiles.ts";
-import { receiptDirectory, receiptName, splitVibeUsage } from "./usageReceipts.ts";
+import { awaitVibeUsage, receiptDirectory, receiptName, splitVibeUsage } from "./usageReceipts.ts";
 
 const VibeTokenUsage = Schema.Struct({
   inputTokens: Schema.optional(Schema.Unknown),
@@ -164,6 +164,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
     kind: "scan",
     provider: "vibe",
     rateModel: vibeRateModel,
+    awaitPersisted: awaitVibeUsage,
     scan: Effect.fn("vibeUsageReader.scan")(function* ({
       instances,
       settings,
@@ -181,6 +182,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
       }
 
       const unifiedDirs = new Set<string>();
+      if (stateDir && !fromMemory) yield* awaitVibeUsage(stateDir);
       for (const instance of instances) {
         // The driver excludes VIBE_* from the host environment before applying overrides.
         const overrides = yield* mergeProviderInstanceEnvironment(

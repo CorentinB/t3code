@@ -2137,7 +2137,7 @@ export const layer: Layer.Layer<
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const mayNeedRewindHistory =
         !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation ||
-        providerThread.nativeMetadata?.replayAfterRollback === true;
+        providerThread.nativeMetadata?.needsHistoryReplay === true;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
       if (

@@ -19,6 +19,13 @@ const decodeRuntime = Schema.decodeUnknownEffect(
   Schema.Struct({
     runtime: Schema.Struct({
       config: activeModelConfig,
+      stats: Schema.optional(
+        Schema.Struct({
+          inputPricePerMillion: Schema.optional(Schema.Number),
+          outputPricePerMillion: Schema.optional(Schema.Number),
+          cachedInputPricePerMillion: Schema.optional(Schema.NullOr(Schema.Number)),
+        }),
+      ),
       activeApprovalPolicy: Schema.Struct({ name: Schema.String }),
       bypassToolPermissions: Schema.Boolean,
       contextWindow: Schema.optional(Schema.Number),

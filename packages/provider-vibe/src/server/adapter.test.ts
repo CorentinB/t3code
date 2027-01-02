@@ -31,6 +31,59 @@ import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
 describe("VibeAdapter", () => {
   it.effect(
+    "interrupts a goal step bound before its start notification and keeps the objective",
+    () =>
+      Effect.gen(function* () {
+        let goal: { goalId: string; revision: number; objective: string; status: string } | null =
+          null;
+        const { host, fake } = yield* makeFakeVibeHost({
+          onRequest: ({ method, params, fake }) => {
+            if (method === "goal/get") return { goal };
+            if (method === "goal/set") {
+              goal = {
+                goalId: "g",
+                revision: (goal?.revision ?? 0) + 1,
+                objective: goal?.objective ?? String(params.objective),
+                status: String(params.status),
+              };
+              return { goal };
+            }
+            if (method === "session/read")
+              return {
+                state: {
+                  session: {
+                    id: fake.sessionId(),
+                    goal,
+                    status: { type: "running", activeTurnId: "next" },
+                  },
+                },
+              };
+          },
+        });
+        const client = yield* AdapterHarness.open(
+          yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host }),
+        );
+        const thread = yield* client.ensureThread();
+        const turn = yield* thread.startTurn("/goal Fix the build");
+        yield* turn.awaitStarted();
+        yield* turn.interrupt();
+        assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+        assert.equal(
+          fake.requests.find((r) => r.method === "turn/interrupt")?.params.expectedTurnId,
+          "next",
+        );
+        yield* thread.turn("/goal status");
+        assert.deepInclude(thread.currentProviderThread().goal, {
+          objective: "Fix the build",
+          status: "paused",
+        });
+        assert.lengthOf(
+          fake.requests.filter((r) => r.method === "goal/set"),
+          2,
+        );
+      }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect(
     "requires a fresh decision for each supervised shell call, including an allowlisted one",
     () =>
       Effect.gen(function* () {
@@ -610,7 +663,8 @@ describe("VibeAdapter", () => {
           assert.deepEqual(empty.messages, []);
           assert.deepEqual((yield* thread.rollback()).messages, []);
           assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback(target))));
-          assert.deepEqual(cuts, ["second", "first"]);
+          assert.isNull(empty.providerThread.nativeThreadRef);
+          assert.deepEqual(cuts, ["second"]);
         }),
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );

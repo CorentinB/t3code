@@ -155,6 +155,61 @@ function runWithFakeSession(
 describe("Vibe replay fixtures", () => {
   itRunsReplayFixtures("vibe", replay);
 
+  it.effect("stops a manual compaction without resuming its unfinished model call", () => {
+    const prompts: string[] = [];
+    const recovered: unknown[] = [];
+    return runWithFakeSession(
+      {
+        steps: [
+          { type: "message", text: "Remember the first exchange" },
+          { type: "message", text: "/compact" },
+          {
+            type: "interrupt",
+            targetRunIndex: 2,
+            waitForTurnItemType: "compaction",
+            waitForTurnItemStatus: "running",
+          },
+          { type: "await_run_status", targetRunIndex: 2, status: "interrupted" },
+          { type: "message", text: "Continue" },
+        ],
+      },
+      {
+        onTurnStart: ({ turnId, fake }) => {
+          prompts.push(fake.sessionId());
+          fake.emitTextTurn(turnId, "Ready");
+        },
+        onRequest: ({ method, params, fake }) => {
+          if (method === "session/context/inject" && prompts.length === 1)
+            recovered.push(params.input);
+          if (method !== "session/compact") return;
+          fake.emitNotification("history/entryAdded", {
+            sessionId: fake.sessionId(),
+            turnId: null,
+            entry: {
+              id: "in-flight",
+              type: "checkpoint",
+              kind: "compaction",
+              generationStatus: "in_progress",
+              details: { trigger: "manual" },
+            },
+          });
+          return {};
+        },
+        beforeResponse: (method) => (method === "session/compact" ? Effect.never : Effect.void),
+      },
+      ({ runs, providerSessions }) => {
+        assert.deepEqual(
+          runs.map((r) => r.status),
+          ["completed", "interrupted", "completed"],
+        );
+        assert.lengthOf(prompts, 2);
+        assert.notEqual(prompts[0], prompts[1]);
+        assert.include(JSON.stringify(recovered), "Remember the first exchange");
+        assert.isFalse(providerSessions.some((s) => s.status === "error"));
+      },
+    );
+  });
+
   it.effect(
     "keeps a native goal running through the next Vibe turn and compacts on request",
     () => {

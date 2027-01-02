@@ -67,7 +67,7 @@ function formatVibeAuthLabel(setup: VibeSetupStatusResult | undefined): {
     return { status: "authenticated", label };
   }
   if (setup.hasApiKey === false) {
-    return { status: "unauthenticated", label: "Not signed in" };
+    return { status: "unauthenticated" };
   }
   return { status: "unknown" };
 }
