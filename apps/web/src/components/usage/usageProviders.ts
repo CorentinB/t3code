@@ -58,7 +58,7 @@ export const PROVIDER_PRESENTATION = {
   },
   vibe: {
     label: "Mistral Vibe",
-    color: "#ff7000",
+    color: "#fa500f",
     driverKind: ProviderDriverKind.make("vibe"),
   },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;
