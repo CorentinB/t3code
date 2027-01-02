@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { providerNeedsInstall } from "@t3tools/client-runtime/provider-install";
 import {
   canManageProviderAccount,
   classifyProviderEnvironmentAccess,
@@ -368,7 +369,9 @@ function ProviderDetail(props: {
         locked={locked}
       />
     ) : null,
-    !locked && provider && canManageProviderAccount(provider) ? (
+    !locked &&
+    provider &&
+    (canManageProviderAccount(provider) || providerNeedsInstall(provider)) ? (
       <ProviderAccount
         key="account"
         environmentId={environmentId}

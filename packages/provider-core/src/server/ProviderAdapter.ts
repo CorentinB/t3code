@@ -389,8 +389,9 @@ export class ProviderAdapterResumeThreadError extends Schema.TaggedError<Provide
 }
 
 /**
- * The native thread is live in another process that owns its writes. Starting
- * a replacement would split the conversation, so callers must not fall back.
+ * The native thread is intact but cannot open yet: another process owns its
+ * writes, the user must fix something first, or the provider stopped answering.
+ * Starting a replacement would split the conversation, so callers must not fall back.
  */
 export class ProviderAdapterThreadInUseError extends Schema.TaggedError<ProviderAdapterThreadInUseError>()(
   "ProviderAdapterThreadInUseError",
@@ -809,6 +810,8 @@ export interface ProviderAdapterRollbackThreadInput {
 }
 
 export interface ProviderAdapterForkThreadInput {
+  /** The row T3 allocated for this fork before opening the destination session. */
+  readonly targetProviderThreadId?: ProviderThreadId;
   /** A later run is active, possibly in a different provider session. */
   readonly sourceBusy?: boolean;
   /** Recheck after copying an unbounded history outside the source's startup lease. */
@@ -945,10 +948,19 @@ export interface ProviderAdapterSessionRuntime {
   readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
   /** Called with the original item after the event pump has persisted or forwarded its update. */
   readonly onTurnItemDelivered?: (item: OrchestrationV2TurnItem) => void;
-  /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
+  /**
+   * Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer
+   * stream. With untilRunOrdinal, the pump waits at that run's terminal until the subscription closes.
+   */
   readonly subscribeEvents?: (
     accept?: (event: ProviderAdapterEvent) => boolean,
+    untilRunOrdinal?: number,
   ) => Effect.Effect<ProviderAdapterEventSubscription>;
+  /**
+   * All work after turn.terminal arrives through session-scoped events. Only for a session with one
+   * thread and no steering by restart, which would give a run two terminals.
+   */
+  readonly sessionOwnsBackgroundWork?: true;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   /**
    * Whether the process holds hooks of a skill, which a resume does not restore. Only the idle
@@ -1023,6 +1035,10 @@ export interface ProviderAdapterSessionRuntime {
     readonly importedNativeSession?: boolean;
     /** The run this load is for, when it continues a run a server restart cut off. */
     readonly restartContinuationRunId?: RunId;
+    /** A resumed session may already have finished this turn before the server reconnects. */
+    readonly restartNativeTurnId?: string;
+    /** Native items already complete on the interrupted run retain their original owner. */
+    readonly restartCompletedItemIds?: ReadonlySet<string>;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterError>;
   /**
    * How a native subagent's first run since `startedAt` ended, waiting for it if it still runs.

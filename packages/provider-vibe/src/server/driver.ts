@@ -1,0 +1,165 @@
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  defaultProviderContinuationIdentity,
+  type ProviderDriver,
+  type ProviderInstance,
+} from "@t3tools/provider-core/server/driver";
+import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
+import {
+  mergeProviderInstanceEnvironment,
+  withVendorCliInstallPath,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
+import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import {
+  haveProviderSnapshotSettingsChanged,
+  makeProviderSnapshotSettingsSource,
+  type ProviderSnapshotSettings,
+} from "@t3tools/provider-core/server/snapshotSettings";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+
+import { VibeSettings } from "../settings.ts";
+import { makeVibeAdapter } from "./adapter.ts";
+import { makeVibeAuth } from "./auth.ts";
+import { makeVibeHost } from "./stdioHost.ts";
+import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
+import { makeVibeTextGeneration } from "./textGeneration.ts";
+import { vibeUsageReader } from "./usage.ts";
+
+const DRIVER_KIND = ProviderDriverKind.make("vibe");
+const decodeVibeSettings = Schema.decodeSync(VibeSettings);
+const VIBE_MAINTENANCE = makeManualOnlyProviderMaintenanceCapabilities({
+  provider: DRIVER_KIND,
+  packageName: null,
+});
+
+export type VibeDriverEnv =
+  | IdAllocator.IdAllocatorV2
+  | McpProviderSessions.McpProviderSessions
+  | ProviderHost.ProviderHost
+  | SecureRandom.SecureRandom
+  | ChildProcessSpawner.ChildProcessSpawner
+  | FileSystem.FileSystem
+  | Path.Path;
+
+export const VibeDriver: ProviderDriver<
+  VibeSettings,
+  VibeDriverEnv,
+  FileSystem.FileSystem | Path.Path
+> = {
+  driverKind: DRIVER_KIND,
+  metadata: { displayName: "Mistral Vibe", supportsMultipleInstances: true },
+  usage: vibeUsageReader,
+  configSchema: VibeSettings,
+  defaultConfig: () => decodeVibeSettings({}),
+  create: Effect.fn("VibeDriver.create")(function* ({
+    instanceId,
+    displayName,
+    accentColor,
+    environment,
+    enabled,
+    config,
+  }) {
+    const host = yield* ProviderHost.ProviderHost;
+    const hostEnvironment = { ...(yield* HostProcess.Environment) };
+    for (const key of Object.keys(hostEnvironment)) {
+      if (/^(?:MISTRAL_API_KEY$|VIBE_)/iu.test(key)) delete hostEnvironment[key];
+    }
+    const processEnvironment = yield* withVendorCliInstallPath(
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    );
+    const effectiveConfig = {
+      ...config,
+      enabled,
+      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+    } satisfies VibeSettings;
+
+    const continuationIdentity = defaultProviderContinuationIdentity({
+      driverKind: DRIVER_KIND,
+      instanceId,
+    });
+    const stampIdentity = withInstanceIdentity({
+      instanceId,
+      driverKind: DRIVER_KIND,
+      displayName,
+      accentColor,
+      continuationGroupKey: continuationIdentity.continuationKey,
+    });
+
+    const stdioHost = yield* makeVibeHost({
+      binaryPath: effectiveConfig.binaryPath,
+      environment: processEnvironment,
+      cwd: host.paths.cwd,
+    });
+
+    const contextWindows = new Map<string, number>();
+    const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<VibeSettings>>({
+      resolveMaintenance: () => Effect.succeed(VIBE_MAINTENANCE),
+      getSettings: snapshotSettings.getSettings,
+      streamSettings: snapshotSettings.streamSettings,
+      haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+      initialSnapshot: (settings) =>
+        makePendingVibeProvider(settings.provider, processEnvironment).pipe(
+          Effect.map(stampIdentity),
+        ),
+      refreshOnInterval: false,
+      checkProvider: checkVibeProviderStatus(effectiveConfig, stdioHost, {
+        startupTimeoutMs: resolveProviderProbeTimeoutMs("vibe", 20_000, processEnvironment),
+        onCatalogDiscovered: (catalog) =>
+          Effect.sync(() => {
+            contextWindows.clear();
+            for (const [slug, size] of catalog.contextWindows) {
+              contextWindows.set(slug, size);
+            }
+          }),
+      }).pipe(Effect.map(stampIdentity)),
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: "Failed to build Mistral Vibe snapshot.",
+            cause,
+          }),
+      ),
+    );
+
+    const orchestrationAdapter = yield* makeVibeAdapter({
+      instanceId,
+      host: stdioHost,
+      getContextWindow: (model) => contextWindows.get(model),
+    });
+    const auth = yield* makeVibeAuth({
+      instanceId,
+      host: stdioHost,
+      onChanged: snapshot.refresh.pipe(Effect.ignore),
+    });
+    return {
+      instanceId,
+      driverKind: DRIVER_KIND,
+      continuationIdentity,
+      displayName,
+      accentColor,
+      enabled,
+      snapshot: { ...snapshot, refreshUsage: () => Effect.void },
+      orchestrationAdapter,
+      auth,
+      textGeneration: yield* makeVibeTextGeneration(stdioHost),
+    } satisfies ProviderInstance;
+  }),
+};

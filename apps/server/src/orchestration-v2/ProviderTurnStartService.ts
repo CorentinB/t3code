@@ -2135,6 +2135,9 @@ export const layer: Layer.Layer<
       }
       const session = sessionResult.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const mayNeedRewindHistory =
+        !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation ||
+        providerThread.nativeMetadata?.needsHistoryReplay === true;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
       if (
@@ -2149,7 +2152,7 @@ export const layer: Layer.Layer<
               handoff.delivery.status === "pending"),
         ) ||
           (providerThread.nativeThreadRef === null &&
-            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            mayNeedRewindHistory &&
             nativeSessionMissesKeptTurns(projection, providerThread, run, {
               allowPendingFreshSession: true,
             })))
@@ -3311,6 +3314,7 @@ export const layer: Layer.Layer<
                 runOrdinal: run.ordinal,
               },
               session.forkThread({
+                targetProviderThreadId: providerThread.id,
                 sourceBusy,
                 sourceAdvanced:
                   sourceProjection.thread.projectId === projection.thread.projectId &&
@@ -3521,10 +3525,10 @@ export const layer: Layer.Layer<
             }),
           );
           if (loaded === undefined) return undefined;
-          // Non-truncating providers clear nativeThreadRef on rollback; replay kept turns into the fresh session.
+          // A rollback that cleared the native reference needs its kept turns in the fresh session.
           const nativeSessionLacksKeptTurns =
             rewoundHandoff === undefined &&
-            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            mayNeedRewindHistory &&
             nativeSessionMissesKeptTurns(projection, loaded, run);
           if (nativeSessionLacksKeptTurns) {
             const {
@@ -3616,7 +3620,7 @@ export const layer: Layer.Layer<
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
         const nativeSessionLacksKeptTurns =
           rewoundHandoff === undefined &&
-          !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+          mayNeedRewindHistory &&
           nativeSessionMissesKeptTurns(projection, providerThread, run);
         // Dispatch prepares no import handoff for a session import: its history is in the native session.
         const importedNativeSession =
@@ -3649,6 +3653,27 @@ export const layer: Layer.Layer<
             retryRunId: run.id,
           });
         }
+        const restartTurn =
+          run.restartContinuationOfRunId !== undefined &&
+          cutTurn?.turn.nativeTurnRef?.strength === "strong"
+            ? cutTurn
+            : undefined;
+        const restartCompletedItemIds = new Set<string>();
+        if (restartTurn) {
+          const { turnItems } = yield* projectionStore.getThreadRecords(
+            projection.thread.id,
+            ["turnItems"],
+            {
+              turnItemRunId: restartTurn.run.id,
+              // Recovery marks in-flight items cancelled before the provider can finish them.
+              turnItemStatuses: ["completed", "failed"],
+            },
+          );
+          for (const item of turnItems) {
+            if (item.providerTurnId === restartTurn.turn.id && item.nativeItemRef?.nativeId)
+              restartCompletedItemIds.add(item.nativeItemRef.nativeId);
+          }
+        }
         const resumed = yield* Effect.result(
           uncertainDelivery ||
             (nativeSessionLacksKeptTurns && !nativeSessionUnprompted) ||
@@ -3674,7 +3699,12 @@ export const layer: Layer.Layer<
                 importedNativeSession,
                 ...(run.restartContinuationOfRunId === undefined
                   ? {}
-                  : { restartContinuationRunId: run.id }),
+                  : {
+                      restartContinuationRunId: run.id,
+                      ...(restartTurn
+                        ? { restartNativeTurnId: restartTurn.nativeTurnId, restartCompletedItemIds }
+                        : {}),
+                    }),
               }),
         );
         if (resumed._tag === "Success" && nativeSessionLacksKeptTurns) {
@@ -3732,9 +3762,9 @@ export const layer: Layer.Layer<
         resumedHandoffContext = undefined;
         resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
-        // Another client is still writing to the native thread, the provider may have resumed it
-        // without answering, or it is an import with nothing to carry over. A fresh session would
-        // split the conversation.
+        // Another client is still writing to the native thread, the user must fix what blocks it,
+        // the provider may have resumed it without answering, or it is an import with nothing to
+        // carry over. A fresh session would split the conversation.
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||

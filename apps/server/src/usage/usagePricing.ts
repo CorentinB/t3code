@@ -36,28 +36,27 @@ export interface ModelRate extends SpeedRates {
 
 export type RateTable = ReadonlyMap<string, ModelRate>;
 
+function configuredRate(prices: UsageModelPriceOverride): ModelRate {
+  const cacheCreationCostPerToken =
+    (prices.cacheWriteCostPerMillionTokens ?? prices.inputCostPerMillionTokens) / 1_000_000;
+  return {
+    inputCostPerToken: prices.inputCostPerMillionTokens / 1_000_000,
+    outputCostPerToken: prices.outputCostPerMillionTokens / 1_000_000,
+    cacheReadCostPerToken:
+      (prices.cacheReadCostPerMillionTokens ?? prices.inputCostPerMillionTokens) / 1_000_000,
+    cacheCreationCostPerToken,
+    cacheCreation1hCostPerToken: cacheCreationCostPerToken,
+    fast: null,
+    ultrafast: null,
+    contextTiers: [],
+  };
+}
+
 export function createOverrideRateTable(
   overrides: Readonly<Record<string, UsageModelPriceOverride>>,
 ): RateTable {
   return new Map(
-    Object.entries(overrides).map(([model, prices]) => {
-      const cacheCreationCostPerToken =
-        (prices.cacheWriteCostPerMillionTokens ?? prices.inputCostPerMillionTokens) / 1_000_000;
-      return [
-        model.trim(),
-        {
-          inputCostPerToken: prices.inputCostPerMillionTokens / 1_000_000,
-          outputCostPerToken: prices.outputCostPerMillionTokens / 1_000_000,
-          cacheReadCostPerToken:
-            (prices.cacheReadCostPerMillionTokens ?? prices.inputCostPerMillionTokens) / 1_000_000,
-          cacheCreationCostPerToken,
-          cacheCreation1hCostPerToken: cacheCreationCostPerToken,
-          fast: null,
-          ultrafast: null,
-          contextTiers: [],
-        },
-      ];
-    }),
+    Object.entries(overrides).map(([model, prices]) => [model.trim(), configuredRate(prices)]),
   );
 }
 
@@ -504,9 +503,11 @@ export type PricedRecord = Pick<
   | "modelCalls"
   | "requestSizeUnknown"
   | "reportedCostUsd"
+  | "modelPrices"
 >;
 
 function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
+  if (record.modelPrices) return configuredRate(record.modelPrices);
   const rate = record.rateModel === undefined ? null : lookupRate(table, record.rateModel);
   return rate ?? lookupRate(table, record.model);
 }

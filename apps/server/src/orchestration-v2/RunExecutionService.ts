@@ -1696,6 +1696,7 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
+        const sessionOwnsBackgroundWork = input.session.sessionOwnsBackgroundWork === true;
         const eventSubscription =
           input.session.subscribeEvents === undefined
             ? { events: input.session.events, close: Effect.void }
@@ -1708,6 +1709,7 @@ export const layer: Layer.Layer<
                       input.attempt.providerTurnId,
                     )
                   : undefined,
+                sessionOwnsBackgroundWork ? input.run.ordinal : undefined,
               );
         const inheritedBackgroundTurnItems = yield* (
           input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
@@ -2205,6 +2207,7 @@ export const layer: Layer.Layer<
             .pipe(Effect.catchCause(() => Effect.succeed(false)));
         });
         const shouldStopProviderEventIngestion = Effect.gen(function* () {
+          if (sessionOwnsBackgroundWork) return yield* Ref.get(rootTerminalSeen);
           if (!(yield* agentTurnsSettled)) {
             return false;
           }

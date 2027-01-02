@@ -61,6 +61,29 @@ describe("usage pricing", () => {
     }
   });
 
+  it("prices each model at its recorded rates, including cached input, unless overridden", () => {
+    const table = parseRateTable({ custom: rate(1) });
+    const call = {
+      ...record("custom"),
+      totals: { ...totals, cacheCreationTokens: 0 },
+      modelPrices: {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 5,
+        cacheReadCostPerMillionTokens: 0.25,
+      },
+    };
+    expect(priceUsageWithCacheSavings(table, call)).toMatchObject({
+      costUsd: 7.25,
+      costSource: "modelPriced",
+      cacheSavingsUsd: 1.75,
+      categoryCostUsd: { input: 2, output: 5, cacheRead: 0.25 },
+    });
+    const overrides = createOverrideRateTable({
+      custom: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 },
+    });
+    expect(priceUsageWithCacheSavings(table, call, overrides).costUsd).toBe(4);
+  });
+
   it("uses custom token rates ahead of public and provider-reported costs", () => {
     const table = parseRateTable({ "example-model": rate(1) });
     const overrides = createOverrideRateTable({

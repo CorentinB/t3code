@@ -10,6 +10,7 @@ import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { vibeClient } from "@t3tools/provider-vibe/client";
 
 // OpenRouter's Ink and Cloud glyphs from https://openrouter.ai/brand.
 export const openRouterIcon: ProviderIcon = {
@@ -73,11 +74,21 @@ export const providerClients = makeProviderClientRegistry([
   kiroClient,
   museClient,
   piClient,
+  vibeClient,
   acpRegistryClient,
 ]);
 
 export function getProviderClient(driver: string | null | undefined) {
   return isProviderDriverKind(driver) ? providerClients.get(driver) : undefined;
+}
+
+export function resolveModelIcon(
+  driver: string | null | undefined,
+  model: { readonly slug: string; readonly name: string },
+) {
+  return getProviderClient(driver)?.modelIcons?.find(
+    ({ matches }) => matches.test(model.slug) || matches.test(model.name),
+  );
 }
 
 export function resolveModelShortName(

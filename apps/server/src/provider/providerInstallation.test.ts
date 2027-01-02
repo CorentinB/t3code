@@ -305,6 +305,7 @@ describe("provider installation routing", () => {
   );
 
   it.effect.each([
+    { kind: "vibe", config: {}, expected: "vendor-start:vibe" },
     { kind: "claudeAgent", config: {}, expected: "vendor-start:claudeAgent" },
     { kind: "claudeAgent", config: { binaryPath: "claude" }, expected: "vendor-start:claudeAgent" },
     { kind: "codex", config: {}, expected: "vendor-start:codex" },
@@ -359,6 +360,7 @@ describe("provider installation routing", () => {
   );
 
   it.effect.each([
+    { kind: "vibe", binaryPath: "/opt/vibe/bin/vibe-app-server" },
     { kind: "claudeAgent", binaryPath: "/opt/claude/bin/claude" },
     { kind: "codex", binaryPath: "~/bin/codex" },
   ])("refuses to install $kind over a custom executable", ({ kind, binaryPath }) =>

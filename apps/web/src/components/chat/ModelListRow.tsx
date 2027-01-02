@@ -1,4 +1,5 @@
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveModelIcon } from "@t3tools/client-runtime/provider-clients";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
 import { CheckIcon, StarIcon } from "lucide-react";
@@ -60,9 +61,10 @@ export const ModelListRow = memo(function ModelListRow(props: {
           "data-disabled:pointer-events-auto data-disabled:cursor-not-allowed",
       )}
     >
-      {/* The logo names the provider; only a sub-provider needs a second line. */}
+      {/* The logo names the provider or its model; only a sub-provider needs a second line. */}
       <ProviderInstanceIcon
         driverKind={props.driverKind}
+        modelIcon={resolveModelIcon(props.driverKind, model)?.icon}
         displayName={props.providerDisplayName}
         accentColor={props.providerAccentColor}
         acpRegistryAgentId={props.acpRegistryAgentId}

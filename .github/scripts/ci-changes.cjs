@@ -118,6 +118,7 @@ const VITE_TASK_TEST_PACKAGES = new Set([
   "@t3tools/provider-opencode",
   "@t3tools/provider-pi",
   "@t3tools/provider-testing",
+  "@t3tools/provider-vibe",
   "@t3tools/secret-provider-core",
   "@t3tools/secret-provider-onepassword",
   "@t3tools/shared",

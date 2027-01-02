@@ -121,7 +121,9 @@ export const providerSignOutNote = (
 ): Msg | string | null =>
   provider.driver === "githubCopilot"
     ? msg`This also signs out Copilot in the terminal and every other GitHub Copilot provider that uses this login on ${{ environment }}.`
-    : null;
+    : provider.driver === "vibe"
+      ? msg`This also signs out the Vibe CLI and other providers that share this Mistral account on ${{ environment }}.`
+      : null;
 
 /**
  * Why an account the provider borrows from another program can't be signed out. T3 Code ignores

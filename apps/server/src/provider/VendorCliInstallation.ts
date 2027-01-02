@@ -1,6 +1,7 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import { probeVibeVersion } from "@t3tools/provider-vibe/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CommandResolutionCache,
@@ -81,6 +82,7 @@ export class VendorCliInstallation extends Context.Service<
 >()("t3/provider/VendorCliInstallation") {}
 
 const DISPLAY_NAMES: Record<VendorCliInstallDriver, string> = {
+  vibe: "Mistral Vibe",
   claudeAgent: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
@@ -157,6 +159,7 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     message: null,
   });
   const states = {
+    vibe: yield* SubscriptionRef.make(idle("vibe")),
     claudeAgent: yield* SubscriptionRef.make(idle("claudeAgent")),
     codex: yield* SubscriptionRef.make(idle("codex")),
     antigravity: yield* SubscriptionRef.make(idle("antigravity")),
@@ -195,6 +198,20 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
       Effect.provideService(Path.Path, path),
     );
     if (executablePath === null) return yield* missing();
+    if (driver === "vibe") {
+      const version = yield* probeVibeVersion({
+        binaryPath: executablePath,
+        environment: env,
+        cwd: home,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.orElseSucceed(() => null),
+      );
+      if (!version) return yield* failure(driver, "verify", "The Vibe app server did not start.");
+      return { executablePath, version };
+    }
     const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env });
     const output = yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(

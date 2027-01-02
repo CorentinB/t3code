@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { providerNeedsInstall } from "@t3tools/client-runtime/provider-install";
 import { useNavigation, usePreventRemove, type StaticScreenProps } from "@react-navigation/native";
 import {
   canManageProviderAccount,
@@ -418,7 +419,9 @@ function ProviderDetail(props: {
             locked={locked}
           />
         ) : null}
-        {!locked && provider && canManageProviderAccount(provider) ? (
+        {!locked &&
+        provider &&
+        (canManageProviderAccount(provider) || providerNeedsInstall(provider)) ? (
           <ProviderAccount environment={environment} provider={provider} signInKey={signInKey} />
         ) : signInKey === null ? null : (
           <SettingsSection title={gt`Account`} footer={signInKey.footer}>

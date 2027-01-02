@@ -462,6 +462,8 @@ interface IdleThreadUnload {
 interface SessionSubscriber {
   readonly queue: Queue.Queue<ProviderSessionEventSignal, Cause.Done>;
   readonly accept: ((event: ProviderAdapter.ProviderAdapterEvent) => boolean) | undefined;
+  /** The run whose terminal event holds back later session events until this subscriber closes. */
+  readonly untilRunOrdinal: number | undefined;
   /** Resolves when the consumer closes its subscription, after storing what it took. */
   readonly closed: Deferred.Deferred<void>;
   consuming: boolean;
@@ -1209,8 +1211,14 @@ export const layerWithOptions = (
         event: ProviderAdapter.ProviderAdapterEvent,
       ) {
         const signal = { type: "event", event } as const;
-        for (const { queue, accept } of (yield* Ref.get(subscribers)).values()) {
-          if (accept === undefined || accept(event)) yield* Queue.offer(queue, signal);
+        for (const subscriber of (yield* Ref.get(subscribers)).values()) {
+          const { queue, accept, untilRunOrdinal, closed } = subscriber;
+          if (accept !== undefined && !accept(event)) continue;
+          yield* Queue.offer(queue, signal);
+          // A session-scoped write bypasses the run queue. Hand it back only after
+          // the run has committed its last snapshot, even for an interrupted turn.
+          if (event.type === "turn.terminal" && event.runOrdinal === untilRunOrdinal)
+            yield* Deferred.await(closed);
         }
       });
 
@@ -3272,12 +3280,14 @@ export const layerWithOptions = (
         function* (
           subscribers: LiveSessionEntry["eventSubscribers"],
           accept?: SessionSubscriber["accept"],
+          untilRunOrdinal?: number,
         ): Effect.fn.Return<ProviderAdapter.ProviderAdapterEventSubscription> {
           const queue = yield* Queue.unbounded<ProviderSessionEventSignal, Cause.Done>();
           const subscriberId = yield* Ref.getAndUpdate(nextSubscriberId, (value) => value + 1);
           const subscriber: SessionSubscriber = {
             queue,
             accept,
+            untilRunOrdinal,
             closed: yield* Deferred.make<void>(),
             consuming: false,
           };
@@ -3348,8 +3358,8 @@ export const layerWithOptions = (
             next.delete(prepared.nativeThreadId);
             return next;
           });
-        const subscribeEvents = (accept?: SessionSubscriber["accept"]) =>
-          makeEventSubscription(eventSubscribers, accept);
+        const subscribeEvents = (accept?: SessionSubscriber["accept"], untilRunOrdinal?: number) =>
+          makeEventSubscription(eventSubscribers, accept, untilRunOrdinal);
         const turnMetrics = (operation: string, model?: string) =>
           withMetrics({
             counter: providerTurnsTotal,

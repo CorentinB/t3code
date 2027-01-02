@@ -1244,6 +1244,39 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("reads Vibe usage from the instance home, ignoring the server's VIBE_HOME", () =>
+    Effect.gen(function* () {
+      const { home, settings } = yield* setup;
+      const dir = NodePath.join(home, ".vibe", "logs", "session", "unified", "session");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(dir, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(dir, "listing-summary.json"),
+          encodeUnknownJsonString({
+            entry: {
+              session: {
+                updatedAt: Date.parse("2026-08-01T10:00:00Z"),
+                tokenUsage: { outputTokens: 17 },
+              },
+            },
+          }),
+        );
+      });
+      const summary = yield* UsageService.make.pipe(
+        Effect.flatMap((service) => service.readSummary({ ...WINDOW, awaitRefresh: true })),
+        Effect.provide(
+          layerService({
+            home,
+            prefix: "vibe-home",
+            settings: withDefaultInstances(settings, "vibe"),
+            environment: { VIBE_HOME: NodePath.join(home, "server") },
+          }),
+        ),
+      );
+      assert.equal(summary.buckets.find((b) => b.provider === "vibe")?.totals.outputTokens, 17);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect(
     "counts Copilot calls once across forks and prices tokens independently of premium requests",
     () =>

@@ -24,6 +24,7 @@ import {
   enabledInstanceSettings,
   runOrchestratorV2ProviderReplayScenario,
   type OrchestratorV2ProviderReplayHarness,
+  type ProviderReplayLayerOptions,
 } from "./ProviderReplayHarness.ts";
 import { materializeReplayTranscriptRuntimeInstructions } from "./ReplayRuntimeInstructions.ts";
 
@@ -40,6 +41,7 @@ const DRIVERS_WITH_REPLAY_FIXTURE_FILES = new Set([
   "muse",
   "opencode",
   "pi",
+  "vibe",
 ]);
 for (const fixture of ORCHESTRATOR_REPLAY_FIXTURES) {
   for (const provider of fixture.providers) {
@@ -100,6 +102,8 @@ export interface ReplayFixtureCase {
   readonly transformTranscript?: (transcript: ProviderReplayTranscript) => ProviderReplayTranscript;
   /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
   readonly providerInstances?: Partial<ProviderInstanceRegistry["Service"]>;
+  /** Replaces the in-memory database, such as to make a write fail. */
+  readonly databaseLayer?: ProviderReplayLayerOptions["databaseLayer"];
 }
 
 export interface ReplayFixtureRun<
@@ -156,6 +160,7 @@ const runFixtureProvider = Effect.fn("runOrchestratorReplayFixture")(function* <
     ...(input.providerInstances === undefined
       ? {}
       : { providerInstances: input.providerInstances }),
+    ...(input.databaseLayer === undefined ? {} : { databaseLayer: input.databaseLayer }),
   }).pipe(provideDeterministicTestRuntime);
   input.driver.assertOutput(result, transcript);
   assertProviderNativeSubagentRootTurns(result);

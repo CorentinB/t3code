@@ -19,6 +19,12 @@ const VENDOR_CLI_INSTALL_COMMANDS = {
     posix: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
     windows: "irm https://antigravity.google/cli/install.ps1 | iex",
   },
+  vibe: {
+    binary: "vibe-app-server",
+    posix: "curl -fsSL https://mistral.ai/vibe/install.sh | bash",
+    windows:
+      'if (!(Get-Command uv -ErrorAction SilentlyContinue)) { irm https://astral.sh/uv/install.ps1 | iex; $env:Path += ";$env:USERPROFILE\\.local\\bin" }; uv tool install --python 3.14 mistral-vibe',
+  },
 } as const;
 
 export type VendorCliInstallDriver = keyof typeof VENDOR_CLI_INSTALL_COMMANDS;
@@ -62,6 +68,7 @@ function vendorCliInstallDirectory(
   const profile = read("USERPROFILE") ?? input.home;
   const localAppData = read("LOCALAPPDATA") ?? `${profile}\\AppData\\Local`;
   switch (driver) {
+    case "vibe":
     case "claudeAgent":
       return `${profile}\\.local\\bin`;
     case "codex":
