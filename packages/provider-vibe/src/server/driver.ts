@@ -1,6 +1,7 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -15,7 +16,10 @@ import {
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  withVendorCliInstallPath,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -29,6 +33,7 @@ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/sna
 
 import { VibeSettings } from "../settings.ts";
 import { makeVibeAdapter } from "./adapter.ts";
+import { makeVibeAuth } from "./auth.ts";
 import { makeVibeHost } from "./stdioHost.ts";
 import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
 import { makeVibeTextGeneration } from "./textGeneration.ts";
@@ -45,6 +50,7 @@ export type VibeDriverEnv =
   | IdAllocator.IdAllocatorV2
   | McpProviderSessions.McpProviderSessions
   | ProviderHost.ProviderHost
+  | SecureRandom.SecureRandom
   | ChildProcessSpawner.ChildProcessSpawner
   | FileSystem.FileSystem
   | Path.Path;
@@ -72,9 +78,8 @@ export const VibeDriver: ProviderDriver<
     for (const key of Object.keys(hostEnvironment)) {
       if (/^(?:MISTRAL_API_KEY$|VIBE_)/iu.test(key)) delete hostEnvironment[key];
     }
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
-      environment,
-      hostEnvironment,
+    const processEnvironment = yield* withVendorCliInstallPath(
+      yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
     );
     const effectiveConfig = {
       ...config,
@@ -137,6 +142,14 @@ export const VibeDriver: ProviderDriver<
       host: stdioHost,
       getContextWindow: (model) => contextWindows.get(model),
     });
+    const auth =
+      processEnvironment.MISTRAL_API_KEY || processEnvironment.VIBE_TOKEN_STORE === "memory"
+        ? undefined
+        : yield* makeVibeAuth({
+            instanceId,
+            host: stdioHost,
+            onChanged: snapshot.refresh.pipe(Effect.ignore),
+          });
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -146,6 +159,7 @@ export const VibeDriver: ProviderDriver<
       enabled,
       snapshot: { ...snapshot, refreshUsage: () => Effect.void },
       orchestrationAdapter,
+      ...(auth ? { auth } : {}),
       textGeneration: yield* makeVibeTextGeneration(stdioHost),
     } satisfies ProviderInstance;
   }),

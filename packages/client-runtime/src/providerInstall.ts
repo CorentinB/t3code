@@ -52,6 +52,7 @@ export const providerNeedsInstall = (
 ): boolean => provider.enabled && !provider.installed && provider.setup?.canInstall === true;
 
 const VENDORS: Readonly<Record<string, string>> = {
+  vibe: "Mistral",
   antigravity: "Google",
   claudeAgent: "Anthropic",
   codex: "OpenAI",
@@ -202,7 +203,8 @@ export function providerRuntimeState(
   const canReplace =
     installation?.installedVersion != null &&
     provider.driver !== "claudeAgent" &&
-    provider.driver !== "codex";
+    provider.driver !== "codex" &&
+    provider.driver !== "vibe";
   const offered =
     !active &&
     !checking &&

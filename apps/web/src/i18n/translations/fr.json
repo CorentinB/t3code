@@ -12977,6 +12977,7 @@
   "ff96bb4d949b8f78": "Clé Gemini ou clé express Vertex AI.",
   "945b72d3ecaa2705": "L’ID du projet, pas son nom.",
   "41379495b4ddb3c5": ["Cela déconnecte aussi Copilot dans le terminal et tous les autres fournisseurs GitHub Copilot qui utilisent cette connexion sur ", ["environment"], "."],
+  "7fda1dba36f3ef1a": ["Cette action déconnecte aussi la CLI Vibe et les autres fournisseurs qui utilisent ce compte Mistral sur ", ["environment"], "."],
   "78331b9f7518abcd": "Copilot utilise votre connexion GitHub CLI, vous ne pouvez donc pas vous déconnecter ici. Utilisez « Changer de compte » pour donner à Copilot sa propre connexion.",
   "e5b98b9e13862f12": [["provider"], " n’a trouvé aucun trousseau système sur ", ["environment"], ". Il peut y enregistrer votre connexion dans un fichier, sans chiffrement. Toute personne pouvant lire vos fichiers pourrait l’utiliser."],
   "65b8ffd0eb87c542": "Un par ligne, dans l’ordre. Chacun est transmis exactement tel quel, donc sans guillemets.",

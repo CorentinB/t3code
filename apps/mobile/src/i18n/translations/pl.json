@@ -8830,6 +8830,7 @@
   "dee784c753004b05": "Zaloguj się, aby używać go tutaj.",
   "5dd2d5fdf0a8b7c2": ["Zaloguj się, aby używać go na ", ["environment"], "."],
   "41379495b4ddb3c5": ["Spowoduje to też wylogowanie Copilota w terminalu i wszystkich innych dostawców GitHub Copilot, którzy używają tego logowania na ", ["environment"], "."],
+  "7fda1dba36f3ef1a": ["Spowoduje to również wylogowanie z interfejsu wiersza poleceń Vibe i z innych usług korzystających z tego konta Mistral w środowisku ", ["environment"], "."],
   "78331b9f7518abcd": "Copilot korzysta z Twojego logowania w GitHub CLI, więc nie możesz się tutaj wylogować. Użyj opcji „Zmień konto”, aby Copilot miał własne logowanie.",
   "e5b98b9e13862f12": [["provider"], " nie znalazł systemowego pęku kluczy na ", ["environment"], ". Może zapisać tam dane logowania w pliku bez szyfrowania. Każdy, kto może czytać Twoje pliki, mógłby ich użyć."],
   "9a846ab3fcde34c3": "Jeszcze nie sprawdzono",

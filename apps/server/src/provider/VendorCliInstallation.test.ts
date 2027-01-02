@@ -56,6 +56,23 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
 
 // Every case runs a POSIX shell script.
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInstallation", () => {
+  it.live("verifies the Vibe server next to the CLI that reports the version", () =>
+    Effect.gen(function* () {
+      const { home, service, env, finished } = yield* makeHarness(
+        `mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\\nexit 2\\n' > "$HOME/.local/bin/vibe-app-server"
+printf '#!/bin/sh\\necho "vibe 3.2.9"\\n' > "$HOME/.local/bin/vibe"
+chmod +x "$HOME/.local/bin/vibe" "$HOME/.local/bin/vibe-app-server"
+`,
+      );
+      const started = yield* service.start({ driver: "vibe", env });
+      assert.deepInclude(yield* finished("vibe", started.operationId), {
+        phase: "succeeded",
+        installedVersion: "3.2.9",
+        executablePath: `${home}/.local/bin/vibe-app-server`,
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
   it.live("runs the vendor script and finds the CLI it put in ~/.local/bin", () =>
     Effect.gen(function* () {
       const { home, service, env } = yield* makeHarness(

@@ -15,6 +15,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import type { VibeSettings } from "../settings.ts";
+import { supportsVibeLogin, usesVibeAccount } from "./auth.ts";
 import {
   readVibeModelCatalogFromChannel,
   vibeModelCapabilities,
@@ -56,20 +57,14 @@ function formatVibeAuthLabel(setup: VibeSetupStatusResult | undefined): {
   readonly label?: string;
 } {
   if (!setup) return { status: "unknown" };
+  if (usesVibeAccount(setup)) return { status: "authenticated", label: "Mistral account" };
   if (setup.hasApiKey === true) {
     const providerName = setup.provider?.name?.trim();
     const label =
-      setup.activeCredentialSource === "cli_oidc" ||
-      setup.activeCredentialSource === "oidc" ||
-      setup.activeCredentialSource === "oauth"
-        ? "Mistral account"
-        : providerName && providerName !== "mistral"
-          ? `Mistral Vibe (${providerName})`
-          : "Mistral API key";
+      providerName && providerName !== "mistral"
+        ? `Mistral Vibe (${providerName})`
+        : "Mistral API key";
     return { status: "authenticated", label };
-  }
-  if (setup.oidcEnabled === true && setup.activeCredentialSource) {
-    return { status: "authenticated", label: "Mistral account" };
   }
   if (setup.hasApiKey === false) {
     return { status: "unauthenticated", label: "Not signed in" };
@@ -109,15 +104,29 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
   if (!settings.enabled) return yield* makePendingVibeProvider(settings);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   let modes: ReadonlyArray<RuntimeMode> = VIBE_PRESENTATION.supportedRuntimeModes;
-  const snapshot = (probe: ProviderProbeResult, models: ReadonlyArray<ServerProviderModel> = []) =>
-    buildServerProvider({
+  const canInstall =
+    !settings.binaryPath.trim() || settings.binaryPath.trim() === "vibe-app-server";
+  const snapshot = (
+    probe: ProviderProbeResult,
+    models: ReadonlyArray<ServerProviderModel> = [],
+    setup?: VibeSetupStatusResult,
+  ) => ({
+    ...buildServerProvider({
       presentation: { ...VIBE_PRESENTATION, supportedRuntimeModes: modes },
       enabled: true,
       checkedAt,
       slashCommands: VIBE_COMMANDS,
       models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
       probe,
-    });
+    }),
+    setup: {
+      canInstall,
+      canAuthenticate:
+        !host.environment.MISTRAL_API_KEY &&
+        host.environment.VIBE_TOKEN_STORE !== "memory" &&
+        (setup ? supportsVibeLogin(setup) : !probe.installed),
+    },
+  });
 
   const startupTimeoutMs = options?.startupTimeoutMs ?? 20_000;
   const probeResult = yield* Effect.scoped(
@@ -174,7 +183,10 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
     yield* options.onCatalogDiscovered(catalog);
   }
 
-  const auth = formatVibeAuthLabel(setup);
+  const auth = {
+    ...formatVibeAuthLabel(setup),
+    canLogout: setup !== undefined && usesVibeAccount(setup),
+  };
   if (auth.status === "unauthenticated") {
     return snapshot(
       {
@@ -183,9 +195,12 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
         status: "warning",
         auth,
         message:
-          "Run `vibe` on this host to sign in or set MISTRAL_API_KEY on the provider instance.",
+          setup && supportsVibeLogin(setup)
+            ? "Sign in to Mistral Vibe in provider settings."
+            : "Run `vibe` on this host to sign in or set MISTRAL_API_KEY on the provider instance.",
       },
       catalog.models,
+      setup,
     );
   }
 
@@ -202,5 +217,6 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
           }),
     },
     catalog.models,
+    setup,
   );
 });

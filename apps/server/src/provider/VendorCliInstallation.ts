@@ -81,6 +81,7 @@ export class VendorCliInstallation extends Context.Service<
 >()("t3/provider/VendorCliInstallation") {}
 
 const DISPLAY_NAMES: Record<VendorCliInstallDriver, string> = {
+  vibe: "Mistral Vibe",
   claudeAgent: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
@@ -157,6 +158,7 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     message: null,
   });
   const states = {
+    vibe: yield* SubscriptionRef.make(idle("vibe")),
     claudeAgent: yield* SubscriptionRef.make(idle("claudeAgent")),
     codex: yield* SubscriptionRef.make(idle("codex")),
     antigravity: yield* SubscriptionRef.make(idle("antigravity")),
@@ -190,12 +192,17 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     const name = DISPLAY_NAMES[driver];
     const missing = () =>
       failure(driver, "verify", `The ${name} installer finished, but T3 Code cannot find the CLI.`);
-    const executablePath = yield* resolveCommandPath(vendorCliBinary(driver), { env }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-    );
+    const locate = (name: string) =>
+      resolveCommandPath(name, { env }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+    const executablePath = yield* locate(vendorCliBinary(driver));
     if (executablePath === null) return yield* missing();
-    const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env });
+    // Vibe installs both programs. Only its interactive CLI accepts --version.
+    const cli = driver === "vibe" ? yield* locate("vibe") : executablePath;
+    if (cli === null) return yield* missing();
+    const spawn = yield* resolveSpawnCommand(cli, ["--version"], { env });
     const output = yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(
         ChildProcess.make(spawn.command, spawn.args, {
