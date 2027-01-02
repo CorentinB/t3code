@@ -511,7 +511,6 @@ export function makeProviderSnapshotFilter(
   identity: ProviderEventRouteIdentity,
   relatedThreadIds: ReadonlyArray<ThreadId> = [],
   initialTurnId: ProviderTurnId | null = null,
-  untilRootTerminal = false,
 ) {
   const threads = new Set([identity.threadId, ...relatedThreadIds]);
   let rootTurnId = initialTurnId;
@@ -538,13 +537,6 @@ export function makeProviderSnapshotFilter(
           rootTurnId = event.providerTurn.id;
         break;
       case "turn.terminal":
-        // The session pump may wait for this consumer to close only on its own terminal.
-        if (
-          untilRootTerminal &&
-          (event.providerThreadId !== identity.providerThreadId ||
-            event.providerTurnId !== rootTurnId)
-        )
-          return false;
         if (event.providerTurnId === rootTurnId) ended = true;
         break;
       case "message.updated":
@@ -1704,21 +1696,17 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
-        const sharedSession =
-          input.session.providerSession.capabilities.sessions
-            .supportsMultipleProviderThreadsPerSession;
-        const sessionOwnsBackgroundWork =
-          !sharedSession && input.session.sessionOwnsBackgroundWork === true;
+        const sessionOwnsBackgroundWork = input.session.sessionOwnsBackgroundWork === true;
         const eventSubscription =
           input.session.subscribeEvents === undefined
             ? { events: input.session.events, close: Effect.void }
             : yield* input.session.subscribeEvents(
-                sharedSession || sessionOwnsBackgroundWork
+                input.session.providerSession.capabilities.sessions
+                  .supportsMultipleProviderThreadsPerSession
                   ? makeProviderSnapshotFilter(
                       routeIdentity,
                       input.relatedThreadIds,
                       input.attempt.providerTurnId,
-                      sessionOwnsBackgroundWork,
                     )
                   : undefined,
                 sessionOwnsBackgroundWork ? input.run.ordinal : undefined,

@@ -345,12 +345,6 @@ describe("RunExecutionService provider event routing", () => {
     assert.isFalse(accepts(terminal, second, secondAfterTurn));
     assert.isTrue(forward(terminal));
     assert.isFalse(forward(message));
-
-    const untilRoot = makeProviderSnapshotFilter(first, [], null, true);
-    assert.isTrue(untilRoot(turn));
-    assert.isFalse(untilRoot(rootTerminal(first, ProviderTurnId.make("old-attempt"))));
-    assert.isFalse(untilRoot(rootTerminal(second, firstTurnId)));
-    assert.isTrue(untilRoot(terminal));
   });
 
   it("routes only enrolled workflow members after the root turn ends", () => {

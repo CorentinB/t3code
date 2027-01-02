@@ -7,6 +7,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId, ChatImageAttachment } from "@t3tools/contracts/chatAttachment";
+import { TOOL_STOPPED_AWAITING_APPROVAL } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
@@ -267,6 +268,12 @@ describe("VibeAdapter", () => {
         const { host } = yield* makeFakeVibeHost({
           onTurnStart: ({ turnId, fake }) => {
             const sessionId = fake.sessionId();
+            if ("error" in reason)
+              fake.emitNotification("turn/retrying", {
+                sessionId,
+                category: "rate_limited",
+                detail: "Waiting",
+              });
             fake.emitNotification("turn/completed", {
               sessionId,
               turn: { sessionId, id: turnId, status: "completed", ...reason },
@@ -288,6 +295,10 @@ describe("VibeAdapter", () => {
         );
         assert.equal(lastErrorClass, "provider_error");
         assert.equal("rateLimited" in terminal, "error" in reason);
+        assert.equal(
+          client.eventsOf("turn_item.updated").some((event) => event.rateLimited === true),
+          "error" in reason,
+        );
       }
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -1316,12 +1327,23 @@ describe("VibeAdapter", () => {
         browserToolsAvailable: false,
         capabilities: new Set(["captain"]),
       });
-      const adapter = yield* makeVibeAdapter({ instanceId, host });
+      let opened: NodeJS.ProcessEnv | undefined;
+      const adapter = yield* makeVibeAdapter({
+        instanceId,
+        host: {
+          ...host,
+          openChannel: (options) => {
+            opened = options?.environment;
+            return host.openChannel(options);
+          },
+        },
+      });
       const client = yield* AdapterHarness.open(adapter, { threadId, model: "test-model" });
       yield* (yield* client.ensureThread()).turn("hello");
 
       const sent = (method: string) => fake.requests.find((r) => r.method === method)?.params;
       assert.deepInclude(sent("session/start")?.agentConfig, { enabledTools: ["t3_code*"] });
+      assert.equal(opened?.VIBE_DISABLED_SKILLS, '["*"]');
       const instructions = JSON.stringify(sent("session/context/inject"));
       assert.include(instructions, "Mistral Vibe");
       assert.notInclude(instructions, "## T3 Code orchestration");
@@ -1527,6 +1549,59 @@ lines.on("line", line => {
       yield* Deferred.await(pending);
       yield* turn.interrupt({ requestRuntimeRestart: true });
       assert.equal((yield* turn.awaitTerminal()).status, "interrupted");
+    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect.each([
+    { end: "stopped unanswered", answer: "cancelled", kind: TOOL_STOPPED_AWAITING_APPROVAL },
+    { end: "stopped once allowed", answer: "answered", kind: undefined },
+    { end: "declined", answer: "answered", error: { code: "tool_denied" }, kind: "declined" },
+  ])("says whether a tool that asked for approval ran ($end)", ({ answer, error, kind }) =>
+    Effect.gen(function* () {
+      const { host } = yield* makeFakeVibeHost({
+        onTurnStart: ({ turnId, fake }) => {
+          const sessionId = fake.sessionId();
+          const add = (entry: object) =>
+            fake.emitNotification("history/entryAdded", { sessionId, turnId, entry });
+          const end = (entryId: string, state: object) =>
+            fake.emitNotification("history/entryUpdated", {
+              sessionId,
+              turnId,
+              entryId,
+              patch: [
+                { op: "replace", path: "/generationStatus", value: "completed" },
+                { op: "replace", path: "/state", value: state },
+              ],
+            });
+          const callback = {
+            ...childApproval.callback,
+            sessionId,
+            turnId,
+            relatedEntryId: "edit",
+          };
+          add({
+            id: "edit",
+            type: "effect",
+            detail: { kind: "file_edit", input: { filePath: "a.ts" } },
+            state: { status: "running" },
+          });
+          add(callback);
+          fake.sendServerRequest(1, "callback/call", { callback });
+          end("approval", { status: answer });
+          end("edit", error ? { status: "failed", error } : { status: "cancelled" });
+          fake.emitNotification("turn/completed", {
+            sessionId,
+            turn: { id: turnId, sessionId, status: "interrupted" },
+          });
+        },
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+      const turn = yield* (yield* client.ensureThread()).startTurn("Edit it");
+      yield* turn.awaitTerminal();
+      const edit = client.turnItems(turn).find(({ type }) => type === "file_change");
+      assert.equal(edit?.status, "cancelled");
+      assert.equal(edit?.toolNonExecutionKind, kind);
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 

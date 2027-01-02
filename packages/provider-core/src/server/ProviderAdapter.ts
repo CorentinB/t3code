@@ -947,14 +947,17 @@ export interface ProviderAdapterSessionRuntime {
   /** Called with the original item after the event pump has persisted or forwarded its update. */
   readonly onTurnItemDelivered?: (item: OrchestrationV2TurnItem) => void;
   /**
-   * Manager runtimes broadcast independent subscriptions. With untilRunOrdinal, accept only the
-   * run's own terminal and always close after its final writes, even on failure. The pump waits there.
+   * Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer
+   * stream. With untilRunOrdinal, the pump waits at that run's terminal until the subscription closes.
    */
   readonly subscribeEvents?: (
     accept?: (event: ProviderAdapterEvent) => boolean,
     untilRunOrdinal?: number,
   ) => Effect.Effect<ProviderAdapterEventSubscription>;
-  /** A single-thread session reports all work after turn.terminal through session-scoped events. */
+  /**
+   * All work after turn.terminal arrives through session-scoped events. Only for a session with one
+   * thread and no steering by restart, which would give a run two terminals.
+   */
   readonly sessionOwnsBackgroundWork?: true;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   /**

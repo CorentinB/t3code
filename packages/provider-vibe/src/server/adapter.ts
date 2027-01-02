@@ -490,6 +490,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* publishWork(initial);
       });
 
+      const openingMcpSession = yield* mcpSessions.read(input.threadId);
       const environment = withAgentDeviceEnvironment(
         {
           ...options.host.environment,
@@ -497,8 +498,10 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
           T3CODE_THREAD_ID: input.threadId,
           [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
+          // A "/review" sent to a captain would otherwise load the user's review skill.
+          ...(isCaptainSession(openingMcpSession) ? { VIBE_DISABLED_SKILLS: '["*"]' } : {}),
         },
-        yield* mcpSessions.read(input.threadId),
+        openingMcpSession,
       );
       const channel: VibeChannel = yield* options.host
         .openChannel({
@@ -671,6 +674,17 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         yield* workChanged.open;
       });
 
+      // Vibe cancels an approval left unanswered before the tool that waited for it.
+      const stoppedAwaitingApproval = (entry: Record<string, unknown>) =>
+        asRecord(entry.state)?.status === "cancelled" &&
+        Array.from(entries.values()).some(
+          (other) =>
+            other.type === "callback" &&
+            other.relatedEntryId === entry.id &&
+            asRecord(other.detail)?.kind === "approval" &&
+            asRecord(other.state)?.status === "cancelled",
+        );
+
       const publishEntry = Effect.fnUntraced(function* (
         turn: ActiveTurn,
         entry: Record<string, unknown>,
@@ -712,6 +726,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           time,
           ...(forcedStatus ? { forcedStatus } : {}),
           ...(appendedShellDelta ? { appendedShellDelta } : {}),
+          stoppedAwaitingApproval: stoppedAwaitingApproval(entry),
         });
         for (const ev of projected) yield* emit(ev);
       });
@@ -979,7 +994,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             if (status === "answered" || status === "expired" || status === "cancelled") {
               yield* settlePendingCallback(cb, status === "answered" ? "resolved" : "cancelled");
             }
-            return;
+            break;
           }
         }
         // The reply that reopens a session already covers the background updates sent before it.

@@ -21,6 +21,10 @@ export type VibeToolPresentation = {
   | Fields<"dynamic_tool", "type" | "toolName" | "input" | "output">
 );
 
+/** The user, a rule or Smart Approve refused the call, so it never ran. */
+export const vibeToolDeclined = (entry: Record<string, unknown>) =>
+  asRecord(asRecord(entry.state)?.error)?.code === "tool_denied";
+
 export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV2TurnItemStatus {
   const state = asRecord(entry.state);
   const status = asString(state?.status);
@@ -34,7 +38,7 @@ export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV
     case "cancelled":
       return "cancelled";
     case "failed":
-      return "failed";
+      return vibeToolDeclined(entry) ? "cancelled" : "failed";
     default:
       return asString(entry.generationStatus) === "completed" ? "completed" : "running";
   }

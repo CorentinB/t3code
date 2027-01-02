@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
+  TOOL_STOPPED_AWAITING_APPROVAL,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -27,6 +28,7 @@ import {
   vibeEffectPresentation,
   vibeEffectStatus,
   vibeEffectTodoSteps,
+  vibeToolDeclined,
 } from "./itemPresentation.ts";
 import {
   asRecord,
@@ -208,6 +210,7 @@ export function projectHistoryEntryEvents(input: {
   readonly time: DateTime.Utc;
   readonly forcedStatus?: OrchestrationV2TurnItemStatus;
   readonly appendedShellDelta?: string;
+  readonly stoppedAwaitingApproval: boolean;
 }): ReadonlyArray<ProviderAdapter.ProviderAdapterEvent> {
   const { entry, base, rootNodeId, itemIdentity, nativeSessionId, instanceId, idAllocator, time } =
     input;
@@ -440,6 +443,11 @@ export function projectHistoryEntryEvents(input: {
       turnItem: {
         ...base,
         ...presented,
+        ...(vibeToolDeclined(entry)
+          ? { toolNonExecutionKind: "declined" }
+          : input.stoppedAwaitingApproval
+            ? { toolNonExecutionKind: TOOL_STOPPED_AWAITING_APPROVAL }
+            : {}),
         status: finalStatus,
         completedAt: finalStatus === "running" ? null : time,
       },
