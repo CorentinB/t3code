@@ -113,7 +113,9 @@ export const VibeDriver: ProviderDriver<
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
       initialSnapshot: (settings) =>
-        makePendingVibeProvider(settings.provider).pipe(Effect.map(stampIdentity)),
+        makePendingVibeProvider(settings.provider, processEnvironment).pipe(
+          Effect.map(stampIdentity),
+        ),
       refreshOnInterval: false,
       checkProvider: checkVibeProviderStatus(effectiveConfig, stdioHost, {
         startupTimeoutMs: resolveProviderProbeTimeoutMs("vibe", 20_000, processEnvironment),
@@ -142,14 +144,11 @@ export const VibeDriver: ProviderDriver<
       host: stdioHost,
       getContextWindow: (model) => contextWindows.get(model),
     });
-    const auth =
-      processEnvironment.MISTRAL_API_KEY || processEnvironment.VIBE_TOKEN_STORE === "memory"
-        ? undefined
-        : yield* makeVibeAuth({
-            instanceId,
-            host: stdioHost,
-            onChanged: snapshot.refresh.pipe(Effect.ignore),
-          });
+    const auth = yield* makeVibeAuth({
+      instanceId,
+      host: stdioHost,
+      onChanged: snapshot.refresh.pipe(Effect.ignore),
+    });
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -159,7 +158,7 @@ export const VibeDriver: ProviderDriver<
       enabled,
       snapshot: { ...snapshot, refreshUsage: () => Effect.void },
       orchestrationAdapter,
-      ...(auth ? { auth } : {}),
+      auth,
       textGeneration: yield* makeVibeTextGeneration(stdioHost),
     } satisfies ProviderInstance;
   }),

@@ -56,12 +56,17 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
 
 // Every case runs a POSIX shell script.
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInstallation", () => {
-  it.live("verifies the Vibe server next to the CLI that reports the version", () =>
+  it.live("verifies the Vibe app server even when another CLI reports a different version", () =>
     Effect.gen(function* () {
       const { home, service, env, finished } = yield* makeHarness(
         `mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\\nexit 2\\n' > "$HOME/.local/bin/vibe-app-server"
-printf '#!/bin/sh\\necho "vibe 3.2.9"\\n' > "$HOME/.local/bin/vibe"
+cat > "$HOME/.local/bin/vibe-app-server" <<'EOF'
+#!/bin/sh
+read -r request
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"vibe-app-server","version":"3.2.9"}}}'
+cat >/dev/null
+EOF
+printf '#!/bin/sh\\necho "vibe 3.2.2"\\n' > "$HOME/.local/bin/vibe"
 chmod +x "$HOME/.local/bin/vibe" "$HOME/.local/bin/vibe-app-server"
 `,
       );

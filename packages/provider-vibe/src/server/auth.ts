@@ -4,7 +4,6 @@ import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlo
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { VibeSetupStatusResult } from "./protocol.ts";
-import { resolveVibeHome } from "./settingsFiles.ts";
 import type { VibeHost } from "./stdioHost.ts";
 
 const decodeSetup = Schema.decodeUnknownEffect(VibeSetupStatusResult);
@@ -23,6 +22,16 @@ export function usesVibeAccount(setup: VibeSetupStatusResult) {
   return source === "cli_oidc" || source === "oidc" || source === "oauth";
 }
 
+export function canSignInToVibe(env: NodeJS.ProcessEnv) {
+  const store = env.VIBE_TOKEN_STORE?.trim().toLowerCase();
+  return (
+    !env.MISTRAL_API_KEY?.trim() &&
+    env.VIBE_AUTH_MECHANISM?.trim().toLowerCase() !== "api_key" &&
+    (!store || store === "keyring" || store === "file") &&
+    (store === "file" || env.VIBE_TEST_DISABLE_KEYRING !== "1")
+  );
+}
+
 export function supportsVibeLogin(setup: VibeSetupStatusResult) {
   return (
     setup.oidcEnabled === true &&
@@ -38,6 +47,7 @@ export const makeVibeAuth = Effect.fn("makeVibeAuth")(function* (options: {
   readonly onChanged: Effect.Effect<void>;
 }) {
   const { host, instanceId } = options;
+  const enabled = canSignInToVibe(host.environment);
   const failure = (operation: "start" | "logout", detail: string, cause?: unknown) =>
     new ProviderSetupError({ instanceId, operation, detail, cause });
   const failed = (cause: unknown) =>
@@ -58,10 +68,13 @@ export const makeVibeAuth = Effect.fn("makeVibeAuth")(function* (options: {
       .request("setup/oidc-start", { flow: "device" })
       .pipe(Effect.flatMap(decodeStart), Effect.mapError(failed));
     let completed = false;
+    // Vibe can finish saving credentials while cancellation is in flight.
     yield* Effect.addFinalizer(() =>
-      completed
-        ? Effect.void
-        : channel.request("setup/oidc-cancel", { attemptId }, 5_000).pipe(Effect.ignore),
+      Effect.gen(function* () {
+        if (!completed)
+          yield* channel.request("setup/oidc-cancel", { attemptId }, 5_000).pipe(Effect.ignore);
+        yield* options.onChanged;
+      }),
     );
     let shown = false;
     while (true) {
@@ -92,33 +105,39 @@ export const makeVibeAuth = Effect.fn("makeVibeAuth")(function* (options: {
     }
     yield* context.verifying;
     const verified = yield* readLogin().pipe(Effect.mapError(failed));
-    if (!usesVibeAccount(verified.setup))
+    if (
+      verified.channel.initializeResult.cliAuthMechanism !== "oidc" ||
+      !usesVibeAccount(verified.setup)
+    )
       return yield* failure("start", "A new Vibe process could not read the saved sign-in.");
-    yield* options.onChanged;
   });
 
   const logout = Effect.gen(function* () {
+    if (!enabled) return yield* failure("logout", "This Vibe instance uses its own credentials.");
     const { channel, setup } = yield* readLogin();
-    if (!usesVibeAccount(setup))
+    if (channel.initializeResult.cliAuthMechanism !== "oidc" || !usesVibeAccount(setup))
       return yield* failure("logout", "This Vibe instance is not using a Mistral account.");
     yield* channel.request("setup/oidc-clear", {});
     yield* options.onChanged;
   }).pipe(
     Effect.scoped,
-    Effect.mapError((cause) => failure("logout", "Vibe could not sign out. Try again.", cause)),
+    Effect.mapError((cause) =>
+      cause._tag === "ProviderSetupError"
+        ? cause
+        : failure("logout", "Vibe could not sign out. Try again.", cause),
+    ),
   );
 
-  // The OS keyring is shared even between different VIBE_HOME directories.
-  const key =
-    host.environment.VIBE_TOKEN_STORE === "file"
-      ? `vibe-file:${yield* resolveVibeHome(host.environment)}`
-      : "vibe-login";
+  // Sign-out also clears a leftover OS keyring entry when Vibe stores tokens in a file.
   return yield* ProviderAuthFlow.make({
     instanceId,
-    credentialBinding: { owner: "provider", key },
-    methods: Effect.succeed([
-      { id: "mistral", name: "Mistral account", description: null, type: "agent" },
-    ]),
+    credentialBinding: {
+      owner: "provider",
+      key: enabled ? "vibe-login" : `vibe-instance:${instanceId}`,
+    },
+    methods: Effect.succeed(
+      enabled ? [{ id: "mistral", name: "Mistral account", description: null, type: "agent" }] : [],
+    ),
     authenticate,
     logout,
   });

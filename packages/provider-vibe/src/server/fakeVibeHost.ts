@@ -44,6 +44,7 @@ export interface FakeVibeChannelControls {
 }
 
 export interface FakeVibeHostOptions {
+  readonly cliAuthMechanism?: string;
   readonly registeredClientHooks?: ReadonlyArray<string>;
   readonly onRespond?: (
     id: string | number,
@@ -213,6 +214,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
             ),
             readSettings: () => Effect.sync(() => options.settings?.() ?? ""),
             initializeResult: {
+              cliAuthMechanism: options.cliAuthMechanism ?? "oidc",
               registeredClientHooks: options.registeredClientHooks ?? ["t3.command"],
               serverInfo: { name: "vibe-app-server", version: "3.2.2" },
             },

@@ -10,6 +10,30 @@ import { checkVibeProviderStatus, makePendingVibeProvider } from "./status.ts";
 import { ENABLED_VIBE_SETTINGS, makeFakeVibeHost, VIBE_PLATFORM_LAYER } from "./fakeVibeHost.ts";
 
 describe("checkVibeProviderStatus", () => {
+  it.effect("does not claim a saved account works on a connection bound to API keys", () =>
+    Effect.gen(function* () {
+      const { host } = yield* makeFakeVibeHost({
+        cliAuthMechanism: "api_key",
+        onRequest: ({ method }) =>
+          method === "setup/status"
+            ? {
+                provider: { name: "mistral" },
+                hasApiKey: true,
+                activeCredentialSource: "cli_oidc",
+                oidcEnabled: true,
+              }
+            : undefined,
+      });
+      const snapshot = yield* checkVibeProviderStatus(ENABLED_VIBE_SETTINGS, {
+        ...host,
+        environment: { VIBE_AUTH_MECHANISM: " API_KEY " },
+      });
+      assert.equal(snapshot.status, "warning");
+      assert.equal(snapshot.auth.status, "unauthenticated");
+      assert.isFalse(snapshot.setup.canAuthenticate);
+      assert.isFalse(snapshot.auth.canLogout);
+    }),
+  );
   it.effect(
     "keeps the device code private, cancels with the owner and verifies the saved login",
     () =>

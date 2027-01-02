@@ -1,6 +1,7 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ProviderInstallState } from "@t3tools/contracts/providerSetup";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import { probeVibeVersion } from "@t3tools/provider-vibe/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CommandResolutionCache,
@@ -192,17 +193,26 @@ export const make = Effect.fn("VendorCliInstallation.make")(function* (
     const name = DISPLAY_NAMES[driver];
     const missing = () =>
       failure(driver, "verify", `The ${name} installer finished, but T3 Code cannot find the CLI.`);
-    const locate = (name: string) =>
-      resolveCommandPath(name, { env }).pipe(
+    const executablePath = yield* resolveCommandPath(vendorCliBinary(driver), { env }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    if (executablePath === null) return yield* missing();
+    if (driver === "vibe") {
+      const version = yield* probeVibeVersion({
+        binaryPath: executablePath,
+        environment: env,
+        cwd: home,
+      }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.orElseSucceed(() => null),
       );
-    const executablePath = yield* locate(vendorCliBinary(driver));
-    if (executablePath === null) return yield* missing();
-    // Vibe installs both programs. Only its interactive CLI accepts --version.
-    const cli = driver === "vibe" ? yield* locate("vibe") : executablePath;
-    if (cli === null) return yield* missing();
-    const spawn = yield* resolveSpawnCommand(cli, ["--version"], { env });
+      if (!version) return yield* failure(driver, "verify", "The Vibe app server did not start.");
+      return { executablePath, version };
+    }
+    const spawn = yield* resolveSpawnCommand(executablePath, ["--version"], { env });
     const output = yield* Effect.gen(function* () {
       const child = yield* spawner.spawn(
         ChildProcess.make(spawn.command, spawn.args, {

@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
 
 export const VibeInitializeResult = Schema.Struct({
+  cliAuthMechanism: Schema.optional(Schema.NullOr(Schema.String)),
   registeredClientHooks: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   serverInfo: Schema.optional(
     Schema.Struct({

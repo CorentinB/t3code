@@ -450,7 +450,8 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
       const rawInit = yield* request(
         "initialize",
         {
-          clientInfo: { name: "t3-code", version: "0.1.0" },
+          // Without a CLI entrypoint Vibe reports a saved account but runs turns with an API key.
+          clientInfo: { name: "t3-code", version: "0.1.0", entrypoint: "programmatic" },
           ...(openOptions?.interactive
             ? {
                 capabilities: {
@@ -492,3 +493,13 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
   });
   return { environment: options.environment, openChannel } satisfies VibeHost;
 });
+
+/** Only the app server's initialize response identifies the program T3 will actually run. */
+export const probeVibeVersion = Effect.fn("VibeHost.probeVersion")(function* (
+  options: VibeHostOptions,
+) {
+  const host = yield* makeVibeHost(options);
+  const channel = yield* host.openChannel();
+  const info = channel.initializeResult.serverInfo;
+  return info?.name === "vibe-app-server" ? info.version.trim() || null : null;
+}, Effect.scoped);
