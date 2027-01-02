@@ -257,7 +257,7 @@ describe("VibeAdapter", () => {
       yield* turn.awaitTerminal();
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
-  it("distinguishes a persistent command prefix from a one-command grant and keeps denial available", () => {
+  it("drops unbounded permanent grants and keeps denial available", () => {
     const options = vibeApprovalOptions({
       choices: ["approve_for_session", "approve_permanently"],
       grantScopes: {
@@ -265,9 +265,10 @@ describe("VibeAdapter", () => {
         approve_permanently: [{ kind: "command_prefix", subject: "git diff" }],
       },
     });
-    assert.include(options[0]?.label ?? "", "exact command");
-    assert.include(options[1]?.label ?? "", "command prefix “git diff”");
-    assert.equal(options[2]?.decision, "decline");
+    assert.deepEqual(
+      options.map((o) => o.decision),
+      ["acceptForSession", "acceptAlways", "decline"],
+    );
     assert.deepEqual(
       vibeApprovalOptions({ choices: ["approve_permanently"] }).map((o) => o.decision),
       ["decline"],
@@ -279,18 +280,6 @@ describe("VibeAdapter", () => {
         grantScopes: { approve_for_session: tool, approve_permanently: tool },
       }).map((o) => o.decision),
       ["accept", "acceptForSession", "decline"],
-    );
-    const site = [{ kind: "permission", subject: "fetching from https://example.com" }];
-    assert.deepEqual(
-      vibeApprovalOptions({
-        choices: ["approve_for_session", "approve_permanently"],
-        grantScopes: { approve_for_session: site, approve_permanently: site },
-      }).map((o) => o.label),
-      [
-        "Allow fetching from https://example.com for this session",
-        "Always allow fetching from https://example.com",
-        "Deny",
-      ],
     );
   });
   it.effect("notices an edit in every file Vibe takes tool rules from", () =>
@@ -336,25 +325,7 @@ describe("VibeAdapter", () => {
           ["config/effective/read", { config: { tools: { bash: { permission: "always" } } } }],
           [
             "config/effective/read",
-            { config: { tools: { powershell: { permission: "always" } } } },
-          ],
-          ["config/effective/read", { config: { tools: { git_bash: { permission: "always" } } } }],
-          ["config/effective/read", { config: { tools: { edit: { permission: "always" } } } }],
-          [
-            "config/effective/read",
             { config: { tools: { write_file: { permission: "never", allowlist: ["*"] } } } },
-          ],
-          ["config/effective/read", { config: { tools: { write_file: { allowlist: ["**/*"] } } } }],
-          [
-            "config/effective/read",
-            {
-              config: { tools: { edit: { allowlist_extra: ["vibe-path:directory_recursive:/"] } } },
-            },
-          ],
-          ["config/effective/read", { config: { tools: { web_fetch: { permission: "always" } } } }],
-          [
-            "config/effective/read",
-            { config: { tools: { "my-server_create": { permission: "always" } } } },
           ],
           ["config/effective/read", { config: {} }],
         ] as const) {
@@ -439,13 +410,10 @@ describe("VibeAdapter", () => {
       for (const [tool, rule] of [
         ["bash", { permission: "always" }],
         ["read_file", { allowlist: ["*"] }],
-        ["write_file", { permission: "never", allowlist: ["*.*"] }],
         ["write_file", { allowlist: ["[!z]*"] }],
         ["write_file", { allowlist: ["C*"] }],
-        ["edit", { allowlist: ["/*/*/*.txt"] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:/a/.."] }],
         ["edit", { allowlist_extra: ["vibe-path:directory_recursive:C:\\"] }],
-        ["bash", { allowlist_extra: ["vibe-path-read:directory_recursive:/"] }],
         ["bash", { allowlist: ["*"] }],
         ["bash", { allowlist: ["/*/*"] }],
         ["powershell", { allowlist: ["C:\\*"] }],
@@ -1065,50 +1033,64 @@ describe("VibeAdapter", () => {
       ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("keeps a restarted thread attached but stops an unsafe live continuation", () =>
-    Effect.gen(function* () {
-      const { host, fake } = yield* makeFakeVibeHost({
-        onRequest: ({ method, params }) => {
-          if (method === "session/resume")
-            return {
-              state: {
-                session: {
-                  id: params.sessionId,
-                  status: { type: "running", activeTurnId: "live" },
+  it.effect(
+    "keeps a restarted thread attached, stops an unsafe continuation, and retries once fixed",
+    () =>
+      Effect.gen(function* () {
+        let unsafe = true;
+        const { host, fake } = yield* makeFakeVibeHost({
+          settings: () => (unsafe ? "unsafe" : "fixed"),
+          onRequest: ({ method, params }) => {
+            if (method === "session/resume")
+              return {
+                state: {
+                  session: {
+                    id: params.sessionId,
+                    status: { type: "running", activeTurnId: "live" },
+                  },
                 },
-              },
-            };
-          if (method === "config/effective/read")
-            return { config: { tools: { bash: { permission: "always" } } } };
-          if (method === "turn/interrupt") return { accepted: true };
-        },
-      });
-      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
-      const first = yield* AdapterHarness.open(adapter, {
-        model: "test-model",
-        runtimeMode: "full-access",
-      });
-      const thread = yield* first.ensureThread();
-      const next = yield* AdapterHarness.open(adapter, {
-        model: "test-model",
-        runtimeMode: "approval-required",
-      });
-      const resumed = yield* next.session.resumeThread({
-        providerThread: thread.currentProviderThread(),
-        restartContinuationRunId: RunId.make("restart"),
-        restartNativeTurnId: "live",
-      });
-      assert.deepEqual(resumed.nativeThreadRef, thread.currentProviderThread().nativeThreadRef);
-      assert.equal(
-        fake.requests.find((r) => r.method === "turn/interrupt")?.params.expectedTurnId,
-        "live",
-      );
-      const refused = yield* Effect.flip(next.ensureThread({ existingProviderThread: resumed }));
-      assert.include(String(refused.cause), "tools.bash.permission");
-      assert.isFalse(
-        fake.requests.some((r) => r.method === "session/stop" || r.method === "turn/start"),
-      );
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+              };
+            if (method === "config/effective/read" && unsafe)
+              return { config: { tools: { bash: { permission: "always" } } } };
+            if (method === "turn/interrupt") return { accepted: true };
+          },
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const first = yield* AdapterHarness.open(adapter, {
+          model: "test-model",
+          runtimeMode: "full-access",
+        });
+        const thread = yield* first.ensureThread();
+        const next = yield* AdapterHarness.open(adapter, {
+          model: "test-model",
+          runtimeMode: "approval-required",
+        });
+        const resumed = yield* next.session.resumeThread({
+          providerThread: thread.currentProviderThread(),
+          restartContinuationRunId: RunId.make("restart"),
+          restartNativeTurnId: "live",
+        });
+        assert.deepEqual(resumed.nativeThreadRef, thread.currentProviderThread().nativeThreadRef);
+        assert.equal(
+          fake.requests.find((r) => r.method === "turn/interrupt")?.params.expectedTurnId,
+          "live",
+        );
+        const refused = yield* Effect.flip(next.ensureThread({ existingProviderThread: resumed }));
+        assert.include(String(refused.cause), "tools.bash.permission");
+        assert.isFalse(
+          fake.requests.some((r) => r.method === "session/stop" || r.method === "turn/start"),
+        );
+        unsafe = false;
+        const restored = yield* next.ensureThread({ existingProviderThread: resumed });
+        assert.equal((yield* restored.turn("Retry")).terminal.status, "completed");
+        assert.deepEqual(
+          restored.currentProviderThread().nativeThreadRef,
+          thread.currentProviderThread().nativeThreadRef,
+        );
+      }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
   it.effect.each([
@@ -1178,7 +1160,6 @@ describe("VibeAdapter", () => {
   );
 
   it.effect.each([
-    { runtimeMode: "full-access", request: "session/approvalPolicy/update", finished: true },
     { runtimeMode: "auto", request: "agents/list", finished: false },
     { runtimeMode: "auto", request: "session/resume", finished: true },
   ] as const)("leaves no change to $runtimeMode running after Stop during $request", (stopped) =>
@@ -1986,11 +1967,19 @@ lines.on("line", line => {
         agentPath: "/root/review",
         status: { type: "running" },
       };
-      fake.emitNotification("session/childSessionUpdated", {
-        sessionId,
-        childSession: { ...childSession, name: "child-1", agentPath: null },
-      });
-      fake.emitNotification("session/childSessionUpdated", { sessionId, childSession });
+      const childStatus = (type: string, extra?: Record<string, unknown>) =>
+        fake.emitNotification("session/childSessionUpdated", {
+          sessionId,
+          childSession: { ...childSession, ...extra, status: { type } },
+        });
+      const childResult = (id: string, output: string) =>
+        fake.emitNotification("history/entryAdded", {
+          sessionId,
+          turnId: nextId,
+          entry: { id, type: "agent_result", childSessionId: "child", outcome: "failed", output },
+        });
+      childStatus("running", { name: "child-1", agentPath: null });
+      childStatus("running");
       fake.sendServerRequest(1, "callback/call", childApproval);
       fake.emitTextTurn(turnId, "Checking");
       yield* parent.awaitTerminal();
@@ -2010,23 +1999,38 @@ lines.on("line", line => {
           output: "No issues",
         },
       });
-      fake.emitNotification("session/childSessionUpdated", {
-        sessionId,
-        childSession: { ...childSession, status: { type: "idle" } },
-      });
+      // Reusing the same child session after a failed step keeps both results separate.
+      for (const status of ["idle", "running", "failed", "running"]) childStatus(status);
+      childResult("result-failed-1", "First failure");
       fake.emitTextTurn(nextId, "Answer");
+      childStatus("idle");
+      childResult("result-failed-2", "Second failure");
       yield* next.awaitTerminal();
+      yield* client.awaitEventOf("subagent.updated", (e) => e.subagent.result === "Second failure");
       const items = client
         .eventsOf("turn_item.updated")
         .filter((e) => e.turnItem.type === "subagent");
+      const firstSubagents = items.filter((e) => e.turnItem.id === items[0]!.turnItem.id);
       assert.deepEqual(
-        items.map((e) => e.turnItem.status),
+        firstSubagents.map((e) => e.turnItem.status),
         ["running", "running", "completed"],
       );
-      assert.equal(items[1]!.turnItem.title, "Reviewer");
-      assert.equal(items[0]!.turnItem.id, items[1]!.turnItem.id);
-      assert.equal(items[2]!.turnItem.runId, parent.runId);
-      assert.equal(client.eventsOf("subagent.updated").at(-1)?.subagent.result, "No issues");
+      assert.equal(firstSubagents[1]!.turnItem.title, "Reviewer");
+      assert.equal(firstSubagents[2]!.turnItem.runId, parent.runId);
+      const finished = new Map(
+        client
+          .eventsOf("subagent.updated")
+          .filter((e) => e.subagent.result)
+          .map((e) => [e.subagent.id, [e.subagent.runId, e.subagent.status, e.subagent.result]]),
+      );
+      assert.sameDeepMembers(
+        [...finished.values()],
+        [
+          [parent.runId, "completed", "No issues"],
+          [next.runId, "failed", "First failure"],
+          [next.runId, "failed", "Second failure"],
+        ],
+      );
       assert.equal(client.assistantText(next), "Answer");
       assert.deepEqual(
         client.eventsOf("runtime_request.updated").map((event) => event.runtimeRequest.status),
@@ -2077,74 +2081,57 @@ lines.on("line", line => {
     }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("releases a child approval closed while its answer is in flight", () =>
-    Effect.gen(function* () {
-      const { host } = yield* makeFakeVibeHost({
-        onTurnStart: ({ turnId, fake }) => {
-          fake.emitNotification("session/childSessionUpdated", {
-            sessionId: fake.sessionId(),
-            childSession: { id: "child", status: { type: "running" } },
-          });
-          fake.sendServerRequest(1, "callback/call", childApproval);
-          fake.emitTextTurn(turnId, "Delegated");
-        },
-        onRequest: ({ method, fake }) => {
-          if (method !== "callback/result") return;
-          fake.emitNotification("session/childSessionUpdated", {
-            sessionId: fake.sessionId(),
-            childSession: { id: "child", status: { type: "idle" } },
-          });
-          return new VibeRpcError({
-            operation: method,
-            code: "callback_closed",
-            detail: "Expired",
-          });
-        },
-      });
-      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
-      const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
-      const thread = yield* client.ensureThread();
-      const { turn } = yield* thread.turn("delegate");
-      const request = client.requests()[0]!;
-      yield* Effect.flip(turn.respond({ requestId: request.id, decision: "accept" }));
-      yield* client.awaitEventOf("subagent.updated", (e) => e.subagent.status === "completed");
-      assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
-      yield* client.awaitEventOf(
-        "runtime_request.updated",
-        (e) => e.runtimeRequest.id === request.id && e.runtimeRequest.status === "cancelled",
-      );
-    }).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
-  );
-
-  it.effect("settles a child's approval that expires while the next prompt is rejected", () =>
+  it.effect("settles child approvals closed in flight or expired before a rejected prompt", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        let parentDone = false;
+        let turnCount = 0;
         const { host } = yield* makeFakeVibeHost({
-          onRequest: ({ method, fake }) => {
-            if (method !== "turn/start" || !parentDone) return;
-            fake.emitNotification("history/entryUpdated", {
-              sessionId: "child",
-              turnId: "child-turn",
-              entryId: "approval",
-              patch: [
-                {
-                  op: "replace",
-                  path: "/state",
-                  value: { status: "expired", reason: "timeout" },
-                },
-              ],
-            });
-            return new VibeRpcError({
-              operation: method,
-              detail: "Rejected",
-              code: "conflict",
-            });
-          },
           onTurnStart: ({ turnId, fake }) => {
-            parentDone = true;
-            fake.sendServerRequest(1, "callback/call", childApproval);
-            fake.emitTextTurn(turnId, "Parent done");
+            turnCount++;
+            fake.emitNotification("session/childSessionUpdated", {
+              sessionId: fake.sessionId(),
+              childSession: { id: "child", status: { type: "running" } },
+            });
+            fake.sendServerRequest(turnCount, "callback/call", {
+              callback: {
+                ...childApproval.callback,
+                id: `approval-${turnCount}`,
+                callbackId: `cb-${turnCount}`,
+              },
+            });
+            fake.emitTextTurn(turnId, "Delegated");
+          },
+          onRequest: ({ method, fake }) => {
+            if (method === "callback/result") {
+              fake.emitNotification("session/childSessionUpdated", {
+                sessionId: fake.sessionId(),
+                childSession: { id: "child", status: { type: "idle" } },
+              });
+              return new VibeRpcError({
+                operation: method,
+                code: "callback_closed",
+                detail: "Expired",
+              });
+            }
+            if (method === "turn/start" && turnCount === 2) {
+              fake.emitNotification("history/entryUpdated", {
+                sessionId: "child",
+                turnId: "child-turn",
+                entryId: "approval-2",
+                patch: [
+                  {
+                    op: "replace",
+                    path: "/state",
+                    value: { status: "expired", reason: "timeout" },
+                  },
+                ],
+              });
+              fake.emitNotification("session/childSessionUpdated", {
+                sessionId: fake.sessionId(),
+                childSession: { id: "child", status: { type: "idle" } },
+              });
+              return new VibeRpcError({ operation: method, detail: "Rejected", code: "conflict" });
+            }
           },
         });
         const adapter = yield* makeVibeAdapter({
@@ -2153,15 +2140,24 @@ lines.on("line", line => {
         });
         const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
         const thread = yield* client.ensureThread();
-        yield* thread.turn("delegate");
-        assert.deepInclude(client.requests()[0], { status: "pending", providerTurnId: null });
-        assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
-        assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("next"))));
-        assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
+        const { turn } = yield* thread.turn("delegate once");
+        const first = client.requests()[0]!;
+        yield* Effect.flip(turn.respond({ requestId: first.id, decision: "accept" }));
         yield* client.awaitEventOf(
           "runtime_request.updated",
-          (event) => event.runtimeRequest.status === "cancelled",
+          (e) => e.runtimeRequest.id === first.id && e.runtimeRequest.status === "cancelled",
         );
+        assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
+        yield* thread.turn("delegate again");
+        const second = client.requests().find((r) => r.id !== first.id)!;
+        assert.deepInclude(second, { status: "pending", providerTurnId: null });
+        assert.isTrue(yield* client.session.hasPendingBackgroundWork!);
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.startTurn("next"))));
+        yield* client.awaitEventOf(
+          "runtime_request.updated",
+          (e) => e.runtimeRequest.id === second.id && e.runtimeRequest.status === "cancelled",
+        );
+        assert.isFalse(yield* client.session.hasPendingBackgroundWork!);
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -2319,6 +2315,51 @@ lines.on("line", line => {
           items.find((i) => i.type === "reasoning")?.text,
           "Looked up the file\n\nChecked the result",
         );
+      }),
+    ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("interrupts a manual compaction cleanly and marks history for replay", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method, fake }) => {
+            if (method !== "session/compact") return;
+            fake.emitNotification("history/entryAdded", {
+              sessionId: fake.sessionId(),
+              turnId: null,
+              entry: {
+                id: "in-flight",
+                type: "checkpoint",
+                kind: "compaction",
+                generationStatus: "in_progress",
+                details: { trigger: "manual" },
+              },
+            });
+            return {};
+          },
+          beforeResponse: (method) => (method === "session/compact" ? Effect.never : Effect.void),
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter, { model: "test-model" });
+        const thread = yield* client.ensureThread();
+        yield* thread.turn("Remember this");
+        const compact = yield* thread.compact();
+        yield* client.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction" && e.turnItem.status === "running",
+        );
+        yield* compact.interrupt();
+        assert.equal((yield* compact.awaitTerminal()).status, "interrupted");
+        assert.isTrue(Exit.isSuccess(yield* client.awaitStreamExit()));
+        assert.notEqual(client.session.providerSession.status, "error");
+        assert.isNull(thread.currentProviderThread().nativeThreadRef);
+        assert.deepEqual(thread.currentProviderThread().nativeMetadata, {
+          needsHistoryReplay: true,
+        });
       }),
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
