@@ -27,6 +27,7 @@ import { readVibeSettings } from "./settingsFiles.ts";
 import {
   asRecord,
   asString,
+  commandHook,
   VibeInitializeResult as VibeInitializeResultSchema,
 } from "./protocol.ts";
 
@@ -454,6 +455,9 @@ export const makeVibeHost = Effect.fn("makeVibeHost")(function* (options: VibeHo
             ? {
                 capabilities: {
                   callbackKinds: ["approval", "user_input"],
+                  ...(!/^(1|true|yes)$/i.test(environment.VIBE_DISABLE_CLIENT_HOOKS?.trim() ?? "")
+                    ? { clientHooks: ["hooks/invoke"], clientHookDefinitions: [commandHook] }
+                    : {}),
                   todoPlan: true,
                   childSessionEvents: true,
                 },

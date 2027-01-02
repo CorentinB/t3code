@@ -64,13 +64,13 @@ export const VibeProviderCapabilities = {
     canCreateEmptyThread: true,
     canReadThreadSnapshot: true,
     canRollbackThread: true,
-    canForkThread: false,
-    canForkFromTurn: false,
+    canForkThread: true,
+    canForkFromTurn: true,
     canForkFromSubagentThread: false,
     exposesNativeThreadId: true,
   },
   turns: {
-    supportsNativeGoals: false,
+    supportsNativeGoals: true,
     exposesNativeTurnId: true,
     emitsTurnStarted: true,
     emitsTurnCompleted: true,
@@ -149,6 +149,7 @@ export const callbackKey = (sessionId: string, callbackId: string) =>
   `${sessionId.length}:${sessionId}:${callbackId}`;
 
 export interface PendingCallbackState {
+  commandHook?: { readonly requestId: string | number; readonly toolCallId: string };
   callback: Record<string, unknown>;
   response?: ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput;
   readonly callbackId: string;

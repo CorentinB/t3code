@@ -44,6 +44,12 @@ export interface FakeVibeChannelControls {
 }
 
 export interface FakeVibeHostOptions {
+  readonly registeredClientHooks?: ReadonlyArray<string>;
+  readonly onRespond?: (
+    id: string | number,
+    result: unknown,
+    fake: FakeVibeChannelControls,
+  ) => void;
   readonly idPrefix?: string;
   readonly autoReply?: boolean;
   readonly models?: ReadonlyArray<Record<string, unknown>>;
@@ -207,6 +213,7 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
             ),
             readSettings: () => Effect.sync(() => options.settings?.() ?? ""),
             initializeResult: {
+              registeredClientHooks: options.registeredClientHooks ?? ["t3.command"],
               serverInfo: { name: "vibe-app-server", version: "3.2.2" },
             },
             request: (method, params, timeoutMs) =>
@@ -393,7 +400,10 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                     );
                 }
               }).pipe(Effect.tap(() => options.beforeResponse?.(method) ?? Effect.void)),
-            respond: () => Effect.void,
+            respond: (id, payload) =>
+              Effect.sync(() =>
+                options.onRespond?.(id, "result" in payload ? payload.result : undefined, controls),
+              ),
             onNotification: (handler) => {
               notificationHandlers.add(handler);
               return () => notificationHandlers.delete(handler);

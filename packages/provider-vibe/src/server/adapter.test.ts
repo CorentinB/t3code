@@ -30,6 +30,74 @@ import { makeVibeAdapter } from "./adapter.ts";
 import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
 describe("VibeAdapter", () => {
+  it.effect(
+    "requires a fresh decision for each supervised shell call, including an allowlisted one",
+    () =>
+      Effect.gen(function* () {
+        const answers: unknown[] = [];
+        const { host } = yield* makeFakeVibeHost({
+          onRequest: ({ method }) =>
+            method === "config/effective/read"
+              ? { config: { tools: { bash: { allowlist: ["pwd"] } } } }
+              : undefined,
+          onTurnStart: ({ fake, turnId }) => {
+            const request = (id: number) =>
+              fake.sendServerRequest(id, "hooks/invoke", {
+                hookId: "t3.command",
+                hookType: "pre_tool",
+                sessionId: fake.sessionId(),
+                turnId,
+                input: {
+                  toolName: "file_system.bash",
+                  toolCallId: `call-${id}`,
+                  toolInput: { command: "pwd" },
+                },
+              });
+            request(1);
+            request(2);
+          },
+          onRespond: (id, result, fake) => {
+            answers.push([id, result]);
+            if (answers.length === 2) fake.emitTextTurn("vibe-test-turn-1", "Done");
+          },
+        });
+        const adapter = yield* makeVibeAdapter({
+          instanceId: ProviderInstanceId.make("vibe"),
+          host,
+        });
+        const client = yield* AdapterHarness.open(adapter);
+        const thread = yield* client.ensureThread();
+        const turn = yield* thread.startTurn("Check twice");
+        const first = yield* turn.awaitRequest();
+        yield* turn.respond({ requestId: first.id, decision: "accept" });
+        const second = yield* turn.awaitRequest((request) => request.id !== first.id);
+        yield* Effect.flip(turn.respond({ requestId: second.id, decision: "acceptForSession" }));
+        yield* turn.respond({
+          requestId: second.id,
+          decision: "decline",
+          feedback: "Already checked",
+        });
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.deepEqual(answers, [
+          [1, { decision: "allow" }],
+          [2, { decision: "deny", reason: "Already checked" }],
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+
+  it.effect("blocks Supervised before sending when the Vibe server ignored the command hook", () =>
+    Effect.gen(function* () {
+      const { host, fake } = yield* makeFakeVibeHost({ registeredClientHooks: [] });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const client = yield* AdapterHarness.open(adapter, { runtimeMode: "full-access" });
+      const thread = yield* client.ensureThread();
+      const error = yield* Effect.flip(
+        thread.startTurn("Check", { runtimePolicy: { runtimeMode: "approval-required" } }),
+      );
+      assert.include(makeProviderFailure({ cause: error }).message, "command hook");
+      assert.isFalse(fake.requests.some((request) => request.method === "turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
   it("distinguishes a persistent command prefix from a one-command grant and keeps denial available", () => {
     const options = vibeApprovalOptions({
       choices: ["approve_for_session", "approve_permanently"],
@@ -458,16 +526,11 @@ describe("VibeAdapter", () => {
             kind: "compaction",
             generationStatus: "completed",
           };
-          history.push({ ...checkpoint, id: "c1" });
-          const unsafe = yield* Effect.result(thread.rollback(target));
-          assert.equal(unsafe._tag, "Failure");
-          assert.isTrue(Exit.isFailure(yield* Effect.exit(thread.rollback())));
-          assert.deepEqual(cuts, []);
-          history[history.length - 1] = {
+          history.push({
             ...checkpoint,
             id: "c1",
             details: { error: { code: "interrupted" } },
-          };
+          });
           const kept = yield* thread.rollback(target);
           assert.deepEqual(
             kept.messages.map((m) => m.text),
@@ -1305,7 +1368,7 @@ describe("VibeAdapter", () => {
           if (method === "session/start" || method === "session/resume")
             assert.includeMembers(
               (params.agentConfig as { disabledTools: string[] }).disabledTools,
-              ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
+              ["cron", "create_goal", "compact_context"],
             );
         }
       }),

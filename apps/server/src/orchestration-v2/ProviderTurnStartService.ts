@@ -2135,6 +2135,9 @@ export const layer: Layer.Layer<
       }
       const session = sessionResult.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      const mayNeedRewindHistory =
+        !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation ||
+        providerThread.nativeMetadata?.replayAfterRollback === true;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
       if (
@@ -2149,7 +2152,7 @@ export const layer: Layer.Layer<
               handoff.delivery.status === "pending"),
         ) ||
           (providerThread.nativeThreadRef === null &&
-            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            mayNeedRewindHistory &&
             nativeSessionMissesKeptTurns(projection, providerThread, run, {
               allowPendingFreshSession: true,
             })))
@@ -3521,10 +3524,10 @@ export const layer: Layer.Layer<
             }),
           );
           if (loaded === undefined) return undefined;
-          // Non-truncating providers clear nativeThreadRef on rollback; replay kept turns into the fresh session.
+          // A rollback that cleared the native reference needs its kept turns in the fresh session.
           const nativeSessionLacksKeptTurns =
             rewoundHandoff === undefined &&
-            !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+            mayNeedRewindHistory &&
             nativeSessionMissesKeptTurns(projection, loaded, run);
           if (nativeSessionLacksKeptTurns) {
             const {
@@ -3616,7 +3619,7 @@ export const layer: Layer.Layer<
         // A provider that cannot truncate rolls back into a fresh native session holding none of the kept turns.
         const nativeSessionLacksKeptTurns =
           rewoundHandoff === undefined &&
-          !session.providerSession.capabilities.checkpointing.providerCanRollbackConversation &&
+          mayNeedRewindHistory &&
           nativeSessionMissesKeptTurns(projection, providerThread, run);
         // Dispatch prepares no import handoff for a session import: its history is in the native session.
         const importedNativeSession =

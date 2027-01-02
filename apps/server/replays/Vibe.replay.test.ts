@@ -155,6 +155,200 @@ function runWithFakeSession(
 describe("Vibe replay fixtures", () => {
   itRunsReplayFixtures("vibe", replay);
 
+  it.effect(
+    "keeps a native goal running through the next Vibe turn and compacts on request",
+    () => {
+      const calls: string[] = [];
+      return runWithFakeSession(
+        {
+          steps: [
+            { type: "message", text: "/goal Fix the build" },
+            { type: "message", text: "/compact" },
+          ],
+        },
+        {
+          onRequest: ({ method, params, fake }) => {
+            const sessionId = fake.sessionId();
+            if (method === "goal/get") return { goal: null };
+            if (method === "goal/set") {
+              calls.push(String(params.objective));
+              const goal = {
+                goalId: "g1",
+                revision: 1,
+                status: "active",
+                objective: params.objective,
+              };
+              const start = (id: string) =>
+                fake.emitNotification("turn/started", {
+                  sessionId,
+                  turn: { id, sessionId, status: "in_progress" },
+                });
+              start("first");
+              fake.emitTextTurn("first", "Working");
+              start("second");
+              fake.emitNotification("session/updated", {
+                sessionId,
+                patch: [
+                  { op: "replace", path: "/goal/status", value: "complete" },
+                  { op: "replace", path: "/goal/tokensUsed", value: 42 },
+                ],
+              });
+              fake.emitTextTurn("second", "Build is green");
+              return { goal };
+            }
+            if (method === "session/compact") {
+              calls.push("compact");
+              const entry = {
+                id: "compact",
+                type: "checkpoint",
+                kind: "compaction",
+                generationStatus: "completed",
+              };
+              fake.emitNotification("history/entryAdded", { sessionId, entry });
+              return {
+                summary: "Build is green",
+                state: { session: { id: sessionId }, history: [entry] },
+              };
+            }
+          },
+        },
+        (projection) => {
+          assert.deepEqual(calls, ["Fix the build", "compact"]);
+          assert.deepEqual(
+            projection.runs.map((r) => r.status),
+            ["completed", "completed"],
+          );
+          assert.deepInclude(projection.providerThreads[0]?.goal, {
+            objective: "Fix the build",
+            status: "complete",
+            tokensUsed: 42,
+          });
+          assert.include(assistantTexts(projection.turnItems).join(" "), "Build is green");
+          assert.isTrue(
+            projection.turnItems.some(
+              (item) => item.type === "compaction" && item.status === "completed",
+            ),
+          );
+        },
+      );
+    },
+  );
+
+  it.effect(
+    "rebuilds the kept exchange in a new Vibe session after rewinding past compaction",
+    () => {
+      const sentTo: string[] = [];
+      const context: unknown[] = [];
+      const history: Record<string, unknown>[] = [];
+      return runWithFakeSession(
+        {
+          steps: [
+            { type: "message", text: "Keep ROSE" },
+            { type: "message", text: "Discard CACTUS" },
+            { type: "rollback", checkpointScopeSuffix: "root", checkpointSuffix: "1" },
+            { type: "await_run_status", targetRunIndex: 2, status: "rolled_back" },
+            { type: "message", text: "Continue" },
+          ],
+        },
+        {
+          onRequest: ({ method, params }) => {
+            if (method === "session/read" && params.history)
+              return { state: { session: { id: params.sessionId }, history } };
+            if (method === "session/context/inject" && sentTo.length === 2)
+              context.push(params.input);
+          },
+          onTurnStart: ({ turnId, params, fake }) => {
+            sentTo.push(fake.sessionId());
+            history.push({
+              id: params.clientUserMessageId,
+              turnId,
+              type: "message",
+              role: "user",
+              source: "turn_start",
+            });
+            if (sentTo.length === 2)
+              history.push({
+                id: "compact",
+                type: "checkpoint",
+                kind: "compaction",
+                generationStatus: "completed",
+              });
+            fake.emitTextTurn(turnId, sentTo.length === 1 ? "First reply" : "Later reply");
+          },
+        },
+        ({ runs }) => {
+          assert.deepEqual(
+            runs.map((r) => r.status),
+            ["completed", "rolled_back", "completed"],
+          );
+          assert.equal(sentTo[0], sentTo[1]);
+          assert.notEqual(sentTo[2], sentTo[0]);
+          const replayed = JSON.stringify(context);
+          assert.include(replayed, "ROSE");
+          assert.include(replayed, "First reply");
+          assert.notInclude(replayed, "CACTUS");
+          assert.notInclude(replayed, "Later reply");
+        },
+      );
+    },
+  );
+
+  it.effect(
+    "copies through the selected user entry and resumes the native fork on its own server",
+    () => {
+      const sentTo: string[] = [];
+      const history: Record<string, unknown>[] = [];
+      const anchors: unknown[] = [];
+      return runWithFakeSession(
+        {
+          steps: [
+            { type: "message", text: "First" },
+            { type: "message", text: "Second" },
+            { type: "fork", fromRunIndex: 1, text: "Continue" },
+          ],
+        },
+        {
+          onRequest: ({ method, params }) => {
+            if (method === "session/read" && params.history)
+              return { state: { session: { id: params.sessionId }, history } };
+            if (method === "session/fork") {
+              anchors.push(params.entryId);
+              return {
+                sourceSessionId: sentTo[0],
+                state: { session: { id: "fork" }, history: history.slice(0, 2) },
+              };
+            }
+          },
+          onTurnStart: ({ turnId, fake }) => {
+            sentTo.push(fake.sessionId());
+            const text = `Answer ${sentTo.length}`;
+            history.push(
+              {
+                id: `prompt-${sentTo.length}`,
+                turnId,
+                type: "message",
+                role: "user",
+                source: "turn_start",
+              },
+              {
+                id: `reply-${sentTo.length}`,
+                turnId,
+                type: "message",
+                role: "assistant",
+                content: [{ type: "text", text }],
+              },
+            );
+            fake.emitTextTurn(turnId, text);
+          },
+        },
+        () => {
+          assert.deepEqual(anchors, ["prompt-1"]);
+          assert.deepEqual(sentTo, ["vibe-test-session-1", "vibe-test-session-1", "fork"]);
+        },
+      );
+    },
+  );
+
   it.effect("keeps the original session after a cold resume with a conflicting tool rule", () => {
     let blocked = false;
     let refused = false;

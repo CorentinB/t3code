@@ -7,6 +7,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
   buildServerProvider,
+  COMPACT_SLASH_COMMAND,
   isCommandMissingCause,
   providerModelsFromSettings,
   type ProviderProbeResult,
@@ -29,6 +30,7 @@ import {
 
 const VIBE_PRESENTATION = {
   displayName: "Mistral Vibe",
+  supportsConversationRollback: true,
   showInteractionModeToggle: false,
   reportsContextWindow: true,
   // Until Vibe reports its modes. T3 lowers a thread whose mode is not listed. Auto is left out
@@ -36,6 +38,15 @@ const VIBE_PRESENTATION = {
   // the adapter's runtime check refuses.
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
 } as const;
+
+const VIBE_COMMANDS = [
+  COMPACT_SLASH_COMMAND,
+  {
+    name: "goal",
+    description: "Set a goal for Vibe to work toward",
+    input: { hint: "Objective, or pause, resume, clear" },
+  },
+];
 
 const FALLBACK_CAPABILITIES = vibeModelCapabilities();
 const decodeSetupStatus = Schema.decodeUnknownOption(VibeSetupStatusResult);
@@ -73,6 +84,7 @@ export const makePendingVibeProvider = Effect.fn("makePendingVibeProvider")(func
     presentation: VIBE_PRESENTATION,
     enabled: settings.enabled,
     checkedAt: DateTime.formatIso(yield* DateTime.now),
+    slashCommands: settings.enabled ? VIBE_COMMANDS : [],
     models: providerModelsFromSettings([], settings.customModels, FALLBACK_CAPABILITIES),
     probe: {
       installed: false,
@@ -102,6 +114,7 @@ export const checkVibeProviderStatus = Effect.fn("checkVibeProviderStatus")(func
       presentation: { ...VIBE_PRESENTATION, supportedRuntimeModes: modes },
       enabled: true,
       checkedAt,
+      slashCommands: VIBE_COMMANDS,
       models: providerModelsFromSettings(models, settings.customModels, FALLBACK_CAPABILITIES),
       probe,
     });

@@ -25,6 +25,7 @@ import {
 import {
   asRecord,
   asString,
+  extractMessageText,
   vibeCompactionStatus,
   vibeApprovalPolicyForRuntimeMode,
   VibeSessionOpenResult,
@@ -63,6 +64,8 @@ const userProblems = {
   unsafe_setting: "Your Vibe settings would skip approvals in this access mode. Check",
   access_mode:
     "Vibe did not apply this access mode. Check your Vibe settings and agent profile, or ask your organization",
+  command_approval:
+    "Supervised needs Vibe's command hook. Update Mistral Vibe and enable client hooks",
   signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
   key_conflict: "Vibe is signed in, but an API key is also set. Remove the key or sign out",
   outdated: "A newer Vibe version saved this conversation. Update Vibe",
@@ -232,8 +235,8 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
   const workspaceFolders = input.runtimePolicy.workspace?.folders.map((f) => f.path) ?? [];
   return {
     cwd: input.cwd,
-    // Vibe can start turns or compact outside T3's run, blocking the next prompt.
-    disabledTools: ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
+    // T3 owns when a goal starts. Vibe needs get_goal and update_goal to finish it.
+    disabledTools: ["cron", "create_goal", "compact_context"],
     // Vibe names T3's own tools t3_code_*.
     ...(input.captain ? { enabledTools: ["t3_code_*"] } : {}),
     ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
@@ -284,6 +287,57 @@ export const readVibeHistory = Effect.fn("VibeOps.readHistory")(function* (
   return pages.reverse().flat();
 });
 
+const isPrompt = (e: Record<string, unknown>) =>
+  e.type === "message" && e.role === "user" && e.source === "turn_start";
+
+const decodeFork = Schema.decodeUnknownEffect(
+  Schema.Struct({ ...VibeSessionOpenResult.fields, sourceSessionId: Schema.String }),
+);
+
+export const forkVibeThread = Effect.fn("VibeOps.forkThread")(function* (
+  rpc: RpcCaller,
+  sourceSessionId: string,
+  cwd: string,
+  args: ProviderAdapter.ProviderAdapterForkThreadInput,
+) {
+  const source = args.sourceProviderThread;
+  const boundary = args.providerTurnId
+    ? args.sourceProviderTurns?.find(
+        (turn) => turn.id === args.providerTurnId && turn.providerThreadId === source.id,
+      )?.nativeTurnRef
+    : source.nativeConversationHeadRef;
+  if (args.sourceBusy || boundary?.strength !== "strong" || !boundary.nativeId)
+    return yield* protocolError("Cannot identify a settled Vibe turn to copy");
+  const history = yield* readVibeHistory(rpc, sourceSessionId);
+  const index = history.findIndex((e) => isPrompt(e) && e.turnId === boundary.nativeId);
+  const entryId = asString(history[index]?.id);
+  // A fork made from a compacted prefix can contain the summary of later turns.
+  if (!entryId || history.some((e, i) => i >= index && vibeCompactionStatus(e) === "completed"))
+    return yield* protocolError("This Vibe turn needs a copy from T3 history");
+
+  // Vibe 3.2.9 accepts afterTurnId but only applies the boundary when given a user entry.
+  const { state, sourceSessionId: confirmed } = yield* rpc("session/fork", {
+    sourceSessionId,
+    entryId,
+    attach: false,
+    agentConfig: { cwd },
+    historyLimit: 500,
+  }).pipe(Effect.flatMap(decodeReply(decodeFork, "Invalid Vibe fork response")));
+  const last = history.findLast((e) => e.type === "message" && e.turnId === boundary.nativeId);
+  const copied = state.history?.findLast((e) => e.type === "message");
+  if (
+    confirmed !== sourceSessionId ||
+    !state.session.id ||
+    state.session.id === sourceSessionId ||
+    !last ||
+    !copied ||
+    copied.role !== last.role ||
+    extractMessageText(copied) !== extractMessageText(last)
+  )
+    return yield* protocolError("Vibe did not confirm the requested fork boundary");
+  return state.session.id;
+});
+
 export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   rpc: RpcCaller,
   sessionId: string,
@@ -293,17 +347,26 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   const target = args.target;
   const kept = target.type === "provider_turn" ? target.providerTurn : undefined;
   const keptId = kept?.nativeTurnRef?.nativeId;
-  const isPrompt = (e: Record<string, unknown>) =>
-    e.type === "message" && e.role === "user" && e.source === "turn_start";
   const index = kept ? history.findIndex((e) => e.turnId === keptId && isPrompt(e)) : -1;
   if (
     kept &&
     (kept.providerThreadId !== args.providerThread.id ||
       kept.nativeTurnRef?.strength !== "strong" ||
-      !asString(kept.nativeTurnRef.nativeId) ||
-      index < 0)
+      !asString(kept.nativeTurnRef.nativeId))
   )
     return yield* protocolError("Could not identify the Vibe turn to keep");
+  if (kept && index < 0) {
+    // Earlier turns may now exist only in the history T3 handed to this session.
+    if (
+      target.appRunOrdinal <= (args.providerThread.lastRunOrdinal ?? 0) &&
+      args.providerThreadTurns.some((t) => t.id === kept.id && t.nativeTurnRef?.nativeId === keptId)
+    )
+      return null;
+    return yield* protocolError("Missing Vibe turn to keep");
+  }
+  // Never reuse a summary that can describe discarded messages, even if the cut is at the tip.
+  if (history.some((entry, i) => i > index && vibeCompactionStatus(entry) === "completed"))
+    return null;
   const dropIndex = history.findIndex(
     (e, i) =>
       i > index &&
@@ -327,11 +390,6 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
     )
   )
     return yield* protocolError("Could not identify the Vibe turn to rewind");
-  // Vibe 3.2.9 can confirm the cut but omit retained messages from the next model request.
-  if (history.some((entry, i) => i >= dropIndex && vibeCompactionStatus(entry) === "completed"))
-    return yield* protocolError(
-      "Vibe cannot preserve context across a compaction. Rewind to a more recent turn or start a new thread.",
-    );
   const { state } = yield* rpc("session/rewind", {
     sessionId,
     entryId,

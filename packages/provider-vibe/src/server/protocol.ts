@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
 
 export const VibeInitializeResult = Schema.Struct({
+  registeredClientHooks: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   serverInfo: Schema.optional(
     Schema.Struct({
       name: Schema.String,
@@ -19,6 +20,14 @@ export const VibeInitializeResult = Schema.Struct({
   ),
 });
 export type VibeInitializeResult = typeof VibeInitializeResult.Type;
+
+export const commandHook = {
+  id: "t3.command",
+  type: "pre_tool",
+  match: "re:^(file_system\\.bash|bash|git_bash|powershell|process[._](start|write))$",
+  onError: "block",
+  timeoutSeconds: 300,
+};
 
 export const VibeModelEntry = Schema.Struct({
   name: Schema.String,
@@ -81,6 +90,7 @@ export const VibePublicTurn = Schema.Struct({
 export type VibePublicTurn = typeof VibePublicTurn.Type;
 
 export const VibePublicSession = Schema.Struct({
+  goal: Schema.optional(Schema.NullOr(JsonObject)),
   rootSessionId: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(
     Schema.Struct({
