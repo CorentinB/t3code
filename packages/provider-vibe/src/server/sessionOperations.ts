@@ -13,7 +13,6 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
-  isCaptainSession,
   type McpProviderSessionConfig,
   withCommandsOnFirstUse,
 } from "@t3tools/provider-core/server/mcpSession";
@@ -176,10 +175,19 @@ export const buildVibeContentBlocks = Effect.fn("VibeOps.buildContentBlocks")(fu
 const VIBE_MCP_SERVER_VARIABLES =
   /^(?:HOME|LOGNAME|PATH|SHELL|TERM|USER|APPDATA|HOMEDRIVE|HOMEPATH|LOCALAPPDATA|PATHEXT|PROCESSOR_ARCHITECTURE|SYSTEMDRIVE|SYSTEMROOT|TEMP|USERNAME|USERPROFILE)$/i;
 
+/** What `enabledTools` leaves a captain: the skill text behind a "/review", and these tools. */
+export const VIBE_CAPTAIN_ENVIRONMENT = {
+  VIBE_DISABLED_SKILLS: '["*"]',
+  VIBE_ENABLE_SUBAGENTS: "false",
+  VIBE_ENABLE_BACKGROUND_PROCESSES: "false",
+  VIBE_ENABLE_CONNECTORS: "false",
+};
+
 export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(function* (input: {
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly mcpSession: McpProviderSessionConfig | undefined;
+  readonly captain: boolean;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
 }) {
   const mcpSession = yield* withCommandsOnFirstUse(input.mcpSession, {
@@ -226,8 +234,8 @@ export const buildVibeAgentConfig = Effect.fn("VibeOps.buildAgentConfig")(functi
     cwd: input.cwd,
     // Vibe can start turns or compact outside T3's run, blocking the next prompt.
     disabledTools: ["cron", "create_goal", "update_goal", "get_goal", "compact_context"],
-    // A captain only coordinates. Vibe names T3's own tools t3_code_*.
-    ...(isCaptainSession(mcpSession) ? { enabledTools: ["t3_code*"] } : {}),
+    // Vibe names T3's own tools t3_code_*.
+    ...(input.captain ? { enabledTools: ["t3_code_*"] } : {}),
     ...(workspaceFolders.length > 0 ? { workspaceRoots: workspaceFolders } : {}),
     ...(extraRoots.length > 0 ? { accessRoots: extraRoots } : {}),
     approvalPolicy,

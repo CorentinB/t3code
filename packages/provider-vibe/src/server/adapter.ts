@@ -74,6 +74,7 @@ import {
 } from "./protocol.ts";
 import {
   buildVibeAgentConfig,
+  VIBE_CAPTAIN_ENVIRONMENT,
   buildVibeContentBlocks,
   readVibeHistory,
   rewindVibeThread,
@@ -491,6 +492,13 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       });
 
       const openingMcpSession = yield* mcpSessions.read(input.threadId);
+      // T3 opens another session when this changes.
+      const captain = isCaptainSession(openingMcpSession);
+      /** A captain has only T3's tools. If they needed approval, it could not even speak. */
+      const sessionPolicy = (
+        policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
+      ): ProviderAdapter.ProviderAdapterRuntimePolicy =>
+        captain ? { ...policy, runtimeMode: "full-access" } : policy;
       const environment = withAgentDeviceEnvironment(
         {
           ...options.host.environment,
@@ -498,8 +506,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
           T3CODE_THREAD_ID: input.threadId,
           [LISTENER_OWNER_ENV]: listenerOwner(input.providerSessionId),
-          // A "/review" sent to a captain would otherwise load the user's review skill.
-          ...(isCaptainSession(openingMcpSession) ? { VIBE_DISABLED_SKILLS: '["*"]' } : {}),
+          ...(captain ? VIBE_CAPTAIN_ENVIRONMENT : {}),
         },
         openingMcpSession,
       );
@@ -1301,6 +1308,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           cwd,
           environment,
           mcpSession: yield* mcpSessions.read(thread?.appThreadId ?? input.threadId),
+          captain,
           runtimePolicy,
         });
         // Reopening the session in Auto keeps its history and background work. Only the reply
@@ -1362,6 +1370,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         args: ProviderAdapter.ProviderAdapterEnsureThreadInput,
         resume?: Parameters<ProviderAdapter.ProviderAdapterSessionRuntime["resumeThread"]>[0],
       ) {
+        const runtimePolicy = sessionPolicy(args.runtimePolicy);
         const imported = resume?.importedNativeSession;
         if (closed || broken) {
           return yield* userError("closed");
@@ -1370,7 +1379,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return yield* protocolError("Cannot switch Mistral Vibe session during an active turn");
         }
         if (
-          ProviderAdapter.runtimePolicyEnvironmentKey(args.runtimePolicy) !==
+          ProviderAdapter.runtimePolicyEnvironmentKey(runtimePolicy) !==
           ProviderAdapter.runtimePolicyEnvironmentKey(input.runtimePolicy)
         ) {
           const error = protocolError(
@@ -1400,7 +1409,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           thread.appThreadId === args.threadId
         ) {
           if (!restartLoad && !resume)
-            yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy);
+            yield* syncModelAndPolicy(args.modelSelection, runtimePolicy);
           return thread;
         }
         if (restartLoad)
@@ -1409,7 +1418,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           cwd,
           environment,
           mcpSession: yield* mcpSessions.read(args.threadId),
-          runtimePolicy: args.runtimePolicy,
+          captain,
+          runtimePolicy,
         });
         const { modelAlias, reasoningEffort, deferred } = yield* resolveModel(
           requestedId ? undefined : args.modelSelection,
@@ -1452,8 +1462,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           // A failed resume makes T3 replace the thread. Check before sending the next prompt.
           if (requestedId && resume) return;
           // Vibe can still have this session open, with sub-agents in the old mode.
-          if (requestedId) yield* updateAccessMode(requestedId, args.runtimePolicy.runtimeMode);
-          yield* verifyRuntime(opened.state.session.id, args.runtimePolicy.runtimeMode);
+          if (requestedId) yield* updateAccessMode(requestedId, runtimePolicy.runtimeMode);
+          yield* verifyRuntime(opened.state.session.id, runtimePolicy.runtimeMode);
           if (requestedId) return;
           if (selectionDiffers(modelAlias, reasoningEffort)) {
             const resolved = yield* resolveModel(
@@ -1489,8 +1499,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           // An unsafe live turn falls through to the same interrupt as any unclaimed turn.
           const canAdopt =
             !running ||
-            (yield* Effect.result(verifyRuntime(requestedId, args.runtimePolicy.runtimeMode)))
-              ._tag === "Success";
+            (yield* Effect.result(verifyRuntime(requestedId, runtimePolicy.runtimeMode)))._tag ===
+              "Success";
           if (nativeId && nativeId === expected && canAdopt) {
             const history = yield* readVibeHistory(rpc, requestedId, {
               state: opened.state,
@@ -1543,7 +1553,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           );
         }
         if (requestedId && !restartLoad && !resume) {
-          yield* syncModelAndPolicy(args.modelSelection, args.runtimePolicy);
+          yield* syncModelAndPolicy(args.modelSelection, runtimePolicy);
         }
         // Vibe drops, for the whole session, MCP tools it finds while the first input creates its
         // agent. Without an answer in time, the message still goes out.
@@ -1702,9 +1712,8 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           setOffered(true);
           return yield* attachTurn(turnInput, restartLoad.nativeId, restartLoad);
         }
-        yield* syncModelAndPolicy(turnInput.modelSelection, turnInput.runtimePolicy);
+        yield* syncModelAndPolicy(turnInput.modelSelection, sessionPolicy(turnInput.runtimePolicy));
         const mcpSession = yield* mcpSessions.read(turnInput.threadId);
-        const captain = isCaptainSession(mcpSession);
         const hasT3Mcp = mcpSession !== undefined && !captain;
         // Compared one by one, so a model change does not repeat the long tool guidance.
         const instructions = [

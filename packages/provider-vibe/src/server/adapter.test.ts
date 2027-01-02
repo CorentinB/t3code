@@ -24,7 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import { makeVibeHost, type VibeHost, VibeRpcError, VibeSessionClosedError } from "./stdioHost.ts";
 import { vibeApprovalOptions } from "./protocol.ts";
-import { buildVibeContentBlocks } from "./sessionOperations.ts";
+import { buildVibeContentBlocks, VIBE_CAPTAIN_ENVIRONMENT } from "./sessionOperations.ts";
 import { readVibeSettings } from "./settingsFiles.ts";
 import { makeVibeAdapter } from "./adapter.ts";
 import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
@@ -1312,7 +1312,7 @@ describe("VibeAdapter", () => {
     ).pipe(Effect.provide(VIBE_PLATFORM_LAYER)),
   );
 
-  it.effect("leaves a captain only T3's tools and its own brief", () =>
+  it.effect("lets a captain speak without asking, with only T3's tools and its own brief", () =>
     Effect.gen(function* () {
       const { host, fake } = yield* makeFakeVibeHost();
       const instanceId = ProviderInstanceId.make("vibe");
@@ -1338,12 +1338,17 @@ describe("VibeAdapter", () => {
           },
         },
       });
+      const supervised = { runtimePolicy: { runtimeMode: "approval-required" } } as const;
       const client = yield* AdapterHarness.open(adapter, { threadId, model: "test-model" });
-      yield* (yield* client.ensureThread()).turn("hello");
+      yield* (yield* client.ensureThread(supervised)).turn("hello", supervised);
 
       const sent = (method: string) => fake.requests.find((r) => r.method === method)?.params;
-      assert.deepInclude(sent("session/start")?.agentConfig, { enabledTools: ["t3_code*"] });
-      assert.equal(opened?.VIBE_DISABLED_SKILLS, '["*"]');
+      assert.deepInclude(sent("session/start")?.agentConfig, {
+        approvalPolicy: "auto-approve",
+        enabledTools: ["t3_code_*"],
+      });
+      assert.isUndefined(sent("session/approvalPolicy/update"));
+      assert.deepInclude(opened, VIBE_CAPTAIN_ENVIRONMENT);
       const instructions = JSON.stringify(sent("session/context/inject"));
       assert.include(instructions, "Mistral Vibe");
       assert.notInclude(instructions, "## T3 Code orchestration");

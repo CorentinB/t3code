@@ -144,6 +144,7 @@ export function parseVibeSessionUsage(
     totals,
     reportedCostUsd: null,
     speed: "standard",
+    requestSizeUnknown: true,
     dedupeKey: JSON.stringify(["vibe", sessionId]),
   };
 }
