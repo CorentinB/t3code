@@ -1,3 +1,4 @@
+import { getProviderClient, resolveModelIcon } from "@t3tools/client-runtime/provider-clients";
 import { useGT } from "gt-react-native";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
@@ -31,6 +32,13 @@ export function ModelRowContent(
 ) {
   const gt = useGT();
   const badge = props.option.providerBadge;
+  // A provider's own section leaves its logo to the heading, unless its models have their own.
+  const showIcon =
+    props.showProvider || getProviderClient(props.option.providerDriver)?.modelIcons !== undefined;
+  const modelIcon = resolveModelIcon(props.option.providerDriver, {
+    slug: props.option.slug,
+    name: props.option.label,
+  })?.icon;
   const disabled =
     props.option.isUnavailable === true || (props.option.isHidden === true && !props.selected);
   const providerNameLabel = props.showProvider && badge?.showBadge ? badge.displayName : null;
@@ -62,12 +70,13 @@ export function ModelRowContent(
         onPress={props.onPress}
       >
         {props.leadingSelection}
-        {props.showProvider ? (
+        {showIcon ? (
           <View className="w-[20px] shrink-0 items-center justify-center">
-            {badge?.showBadge ? (
+            {props.showProvider && badge?.showBadge ? (
               <ProviderInstanceIcon
                 iconUrl={props.option.providerIconUrl}
                 provider={props.option.providerDriver}
+                modelIcon={modelIcon}
                 displayName={badge.displayName}
                 accentColor={badge.accentColor}
                 badgeText={badge.initials}
@@ -79,6 +88,7 @@ export function ModelRowContent(
               <ProviderIcon
                 iconUrl={props.option.providerIconUrl}
                 provider={props.option.providerDriver}
+                modelIcon={modelIcon}
                 size={20}
               />
             )}

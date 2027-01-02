@@ -36,10 +36,19 @@ export interface ProviderIconGradient {
   readonly stops: ReadonlyArray<{ readonly offset: number; readonly color: string }>;
 }
 
+/** Artwork a maker gives one of its models. The first match on a model's slug or name wins. */
+export interface ProviderModelIcon {
+  readonly id: string;
+  readonly matches: RegExp;
+  readonly icon: ProviderIcon;
+}
+
 export interface ProviderClientDefinition {
   readonly driverKind: ProviderDriverKind;
   readonly label: string;
   readonly icon?: ProviderIcon;
+  /** Shown in model lists in place of `icon`. */
+  readonly modelIcons?: ReadonlyArray<ProviderModelIcon>;
   /** Model-name family prefixes the provider's own icon already shows, e.g. "Claude ". */
   readonly modelFamilies?: ReadonlyArray<string>;
   readonly settingsSchema: ProviderSettingsSchema;

@@ -27,6 +27,17 @@ import piLight from "./pi-light.svg";
 import piDark from "./pi-dark.svg";
 import vibeLight from "./vibe-light.svg";
 import vibeDark from "./vibe-dark.svg";
+import vibelarge4 from "./vibe-large-4.svg";
+import vibelarge3 from "./vibe-large-3.svg";
+import vibemedium from "./vibe-medium.svg";
+import vibesmall from "./vibe-small.svg";
+import vibeflash from "./vibe-flash.svg";
+import vibenano from "./vibe-nano.svg";
+import vibedevstral from "./vibe-devstral.svg";
+import vibecodestral from "./vibe-codestral.svg";
+import vibemagistral from "./vibe-magistral.svg";
+import vibeministral from "./vibe-ministral.svg";
+import vibeleanstral from "./vibe-leanstral.svg";
 import antigravity from "./antigravity.png";
 
 export const providerIcons: Record<string, { light: ImageLoader; dark: ImageLoader }> = {
@@ -43,5 +54,16 @@ export const providerIcons: Record<string, { light: ImageLoader; dark: ImageLoad
   openrouter: { light: openrouterLight, dark: openrouterDark },
   pi: { light: piLight, dark: piDark },
   vibe: { light: vibeLight, dark: vibeDark },
+  "vibe/large-4": { light: vibelarge4, dark: vibelarge4 },
+  "vibe/large-3": { light: vibelarge3, dark: vibelarge3 },
+  "vibe/medium": { light: vibemedium, dark: vibemedium },
+  "vibe/small": { light: vibesmall, dark: vibesmall },
+  "vibe/flash": { light: vibeflash, dark: vibeflash },
+  "vibe/nano": { light: vibenano, dark: vibenano },
+  "vibe/devstral": { light: vibedevstral, dark: vibedevstral },
+  "vibe/codestral": { light: vibecodestral, dark: vibecodestral },
+  "vibe/magistral": { light: vibemagistral, dark: vibemagistral },
+  "vibe/ministral": { light: vibeministral, dark: vibeministral },
+  "vibe/leanstral": { light: vibeleanstral, dark: vibeleanstral },
   antigravity: { light: antigravity, dark: antigravity },
 };

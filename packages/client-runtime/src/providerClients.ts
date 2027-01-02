@@ -82,6 +82,15 @@ export function getProviderClient(driver: string | null | undefined) {
   return isProviderDriverKind(driver) ? providerClients.get(driver) : undefined;
 }
 
+export function resolveModelIcon(
+  driver: string | null | undefined,
+  model: { readonly slug: string; readonly name: string },
+) {
+  return getProviderClient(driver)?.modelIcons?.find(
+    ({ matches }) => matches.test(model.slug) || matches.test(model.name),
+  );
+}
+
 export function resolveModelShortName(
   model: { readonly name: string; readonly shortName?: string | undefined },
   driverKind: ProviderDriverKind | null | undefined,

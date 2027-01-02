@@ -8,6 +8,7 @@ import {
   isReasoningSelect,
   selectableProviderOptionChoices,
 } from "@t3tools/client-runtime/model-traits";
+import { getProviderClient, resolveModelIcon } from "@t3tools/client-runtime/provider-clients";
 import { textGenerationConfig } from "@t3tools/client-runtime/settings-models";
 import { pinnedQueuedEditModel } from "@t3tools/client-runtime/queued-run-edit";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -372,6 +373,9 @@ function ModelRowView(props: MainRowMap["model"]) {
   const theme = useTheme();
   const m = useMessages();
   const actions = useContext(ActionsContext);
+  // A provider's own section leaves its logo to the heading, unless its models have their own.
+  const showIcon =
+    props.showProvider || getProviderClient(props.option.driver)?.modelIcons !== undefined;
   return (
     <View layout={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 2 }}>
       <View
@@ -394,20 +398,26 @@ function ModelRowView(props: MainRowMap["model"]) {
             minHeight: 48,
           }}
         >
-          {props.showProvider ? (
+          {showIcon ? (
             <View
               layout={{
-                minWidth: props.reserveBadge ? BADGED_ICON_WIDTH : 20,
+                minWidth: props.showProvider && props.reserveBadge ? BADGED_ICON_WIDTH : 20,
                 alignItems: "flex-start",
               }}
             >
               <ProviderInstanceIcon
                 driver={props.option.driver}
+                modelIconId={
+                  resolveModelIcon(props.option.driver, {
+                    slug: props.option.selection.model,
+                    name: props.option.label,
+                  })?.id
+                }
                 iconUrl={props.option.providerIconUrl}
                 displayName={props.option.providerLabel}
                 accentColor={props.option.providerBadge?.accentColor}
                 badgeText={props.option.providerBadge?.initials}
-                showBadge={props.option.providerBadge?.showBadge === true}
+                showBadge={props.showProvider && props.option.providerBadge?.showBadge === true}
                 surfaceColor={props.selected ? theme.groupedCard : theme.screen}
                 size={20}
               />

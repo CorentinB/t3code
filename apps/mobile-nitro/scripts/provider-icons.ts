@@ -96,6 +96,15 @@ for (const [driver, icon] of [...icons].toSorted(([a], [b]) => a.localeCompare(b
   }
   entries.push(`  ${JSON.stringify(driver)}: { light: ${name}Light, dark: ${name}Dark },`);
 }
+// Model artwork has one version for both themes.
+for (const { driverKind, modelIcons = [] } of providerClients.definitions) {
+  for (const { id, icon } of modelIcons) {
+    const name = `${driverKind}-${id}`.replace(/[^A-Za-z0-9]/g, "");
+    NodeFS.writeFileSync(NodePath.join(directory, `${driverKind}-${id}.svg`), svg(icon, "light"));
+    imports.push(`import ${name} from "./${driverKind}-${id}.svg";`);
+    entries.push(`  "${driverKind}/${id}": { light: ${name}, dark: ${name} },`);
+  }
+}
 // Antigravity ships a bitmap mark rather than path data.
 NodeFS.copyFileSync(
   NodePath.join(import.meta.dirname, "../../mobile/assets/antigravity.png"),

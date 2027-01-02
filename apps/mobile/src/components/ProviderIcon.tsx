@@ -22,6 +22,8 @@ import {
 
 type ProviderIconProps = {
   readonly provider: string | null | undefined;
+  /** Stands in for the provider's logo, for a model that has its own. */
+  readonly modelIcon?: typeof openRouterIcon | undefined;
   readonly iconUrl?: string | null | undefined;
   readonly size?: number;
 };
@@ -107,13 +109,14 @@ export function ProviderIcon(props: ProviderIconProps) {
   }
 
   const packageIcon =
-    props.provider === "openrouter"
+    props.modelIcon ??
+    (props.provider === "openrouter"
       ? openRouterIcon
       : props.provider === "xai" || props.provider === "grok"
         ? xaiIcon
         : props.provider === "elevenlabs"
           ? elevenLabsIcon
-          : getProviderClient(props.provider)?.icon;
+          : getProviderClient(props.provider)?.icon);
   if (packageIcon) {
     const themeFill = (fill: { readonly light: string; readonly dark: string }) =>
       isDarkMode ? fill.dark : fill.light;
@@ -169,6 +172,7 @@ export function ProviderIcon(props: ProviderIconProps) {
 export function ProviderInstanceIcon(props: {
   readonly iconUrl?: string | null;
   readonly provider: string | null | undefined;
+  readonly modelIcon?: typeof openRouterIcon | undefined;
   readonly size?: number;
   readonly displayName: string;
   readonly accentColor?: string;
@@ -222,7 +226,12 @@ export function ProviderInstanceIcon(props: {
   ) : null;
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
-      <ProviderIcon iconUrl={props.iconUrl} provider={props.provider} size={size} />
+      <ProviderIcon
+        iconUrl={props.iconUrl}
+        provider={props.provider}
+        modelIcon={props.modelIcon}
+        size={size}
+      />
       {corner && badge ? (
         // An absolute view is capped at the logo width, so a wider anchor holds the tab.
         <View

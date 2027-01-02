@@ -1,6 +1,7 @@
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { defineProviderClient } from "@t3tools/provider-core/client";
 
+import { vibeModelIcons } from "./modelIcons.ts";
 import { VibeSettings } from "./settings.ts";
 
 const both = (color: string) => ({ light: color, dark: color });
@@ -23,4 +24,5 @@ export const vibeClient = defineProviderClient({
       { fill: both("#C4001D"), d: "M11 111h60v20H11zM91 111h60v20H91z" },
     ],
   },
+  modelIcons: vibeModelIcons,
 });

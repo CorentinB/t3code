@@ -52,6 +52,8 @@ function acpImageStyle(tintColor: string, opacity?: number): ImageStyleProps {
  */
 export const ProviderIcon = memo(function ProviderIcon(props: {
   readonly driver: string;
+  /** Stands in for the provider's mark, for a model that has its own (resolveModelIcon). */
+  readonly modelIconId?: string | undefined;
   readonly size: number;
   readonly iconUrl?: string | null | undefined;
   readonly opacity?: number;
@@ -82,7 +84,10 @@ export const ProviderIcon = memo(function ProviderIcon(props: {
       />
     );
   }
-  const icon = providerIcons[props.driver];
+  const icon =
+    providerIcons[
+      props.modelIconId === undefined ? props.driver : `${props.driver}/${props.modelIconId}`
+    ];
   if (icon === undefined) {
     return <Icon name="cpu" size={props.size} color={theme.secondary} opacity={props.opacity} />;
   }
@@ -102,6 +107,7 @@ export const ProviderIcon = memo(function ProviderIcon(props: {
  */
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
   readonly driver: string;
+  readonly modelIconId?: string | undefined;
   readonly size: number;
   readonly iconUrl?: string | null | undefined;
   readonly displayName: string;
@@ -118,6 +124,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     return (
       <ProviderIcon
         driver={props.driver}
+        modelIconId={props.modelIconId}
         size={props.size}
         iconUrl={props.iconUrl}
         opacity={props.opacity}
@@ -131,6 +138,7 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     <View layout={{ flexDirection: "row", alignItems: "flex-end" }}>
       <ProviderIcon
         driver={props.driver}
+        modelIconId={props.modelIconId}
         size={props.size}
         iconUrl={props.iconUrl}
         opacity={props.opacity}
