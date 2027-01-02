@@ -94,7 +94,11 @@ import {
   protocolError,
   userError,
 } from "./sessionOperations.ts";
-import { makeVibeSessionConfig, type VibeModelConfig } from "./sessionConfig.ts";
+import {
+  decodeRuntimeModel,
+  makeVibeSessionConfig,
+  type VibeRuntimeModel,
+} from "./sessionConfig.ts";
 import { commandApproval, commandHookEnded, makeCommandGrants } from "./commandApproval.ts";
 import { goalUpdate, manageGoal, pauseGoal, readGoal } from "./goals.ts";
 import { makeVibeUsageRecorder } from "./usageReceipts.ts";
@@ -1192,10 +1196,10 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
           return;
         }
         if (method === "runtime/updated") {
-          const model = asRecord(asRecord(asRecord(params.runtime)?.config)?.activeModel);
-          const name = asString(model?.name) ?? asString(model?.alias);
-          if (name) usage.select(asString(model?.alias) ?? name, name);
           runtimeChanged = true;
+          if (outdated) return;
+          const model = decodeRuntimeModel(params.runtime);
+          if (Option.isSome(model)) usage.select(model.value);
           return;
         }
         if (method === "session/childSessionUpdated") {
@@ -1467,12 +1471,10 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
       const selectionDiffers = (alias?: string, effort?: string) =>
         (alias !== undefined && alias !== session.model) ||
         (effort !== undefined && effort !== currentReasoningEffort);
-      const recordModel = (
-        { activeModel }: VibeModelConfig,
-        stats?: (typeof VibeStatsUpdatedParams.Type)["stats"],
-      ) => {
+      const recordModel = (runtime: VibeRuntimeModel) => {
+        const { activeModel } = runtime.config;
         session = { ...session, model: activeModel.alias };
-        usage.select(activeModel.alias, activeModel.name ?? activeModel.alias, stats);
+        usage.select(runtime);
         currentReasoningEffort = activeModel.thinking;
       };
 
@@ -1481,7 +1483,7 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
         currentRuntimeMode = undefined;
         const runtime = yield* readRuntime(sessionId, mode);
         // Session model pins can be null until the first turn. The runtime has the active choice.
-        recordModel(runtime.config, runtime.stats);
+        recordModel(runtime);
         knownContextWindow = runtime.contextWindow ?? knownContextWindow;
         currentRuntimeMode = mode;
       });
@@ -1582,12 +1584,12 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
             session.model,
           );
           if (selectionDiffers(modelAlias, effort)) {
-            const config = yield* writeModel(nativeSessionId, modelAlias, effort);
-            if (!config) {
+            const runtime = yield* writeModel(nativeSessionId, modelAlias, effort);
+            if (!runtime) {
               if (!active) return yield* protocolError("Vibe has not applied the model change yet");
               return;
             }
-            recordModel(config);
+            recordModel(runtime);
             if (selectionDiffers(modelAlias, effort)) return yield* userError("agent_profile");
           }
         }
@@ -1666,8 +1668,11 @@ export const makeVibeAdapter = Effect.fn("makeVibeAdapter")(function* (
               sessionId: requestedId,
               agentConfig,
               ...(resume?.restartContinuationRunId ? { historyLimit: 500 } : {}),
-              // Only a T3 restart continuation can adopt work left by the old process.
-              ...(!resume?.restartNativeTurnId && !imported ? { interruptLeftTurn: true } : {}),
+              // Resume a suspended goal once through goal/set. Replaying its unfinished step
+              // here would start another model call before T3 can bind the continuation.
+              ...(!imported && (!resume?.restartNativeTurnId || existing?.goal?.status === "active")
+                ? { interruptLeftTurn: true }
+                : {}),
             })
           : rpc("session/start", {
               agentConfig,

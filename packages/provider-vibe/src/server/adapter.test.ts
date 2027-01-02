@@ -30,6 +30,56 @@ import { makeVibeAdapter } from "./adapter.ts";
 import { VIBE_PLATFORM_LAYER, makeFakeVibeHost } from "./fakeVibeHost.ts";
 
 describe("VibeAdapter", () => {
+  it.effect("resumes a suspended goal without also replaying the step left by a crash", () =>
+    Effect.gen(function* () {
+      const goal = {
+        goalId: "g1",
+        objective: "Fix the build",
+        revision: 3,
+        status: "paused",
+        statusReason: "suspended",
+      };
+      const { host, fake } = yield* makeFakeVibeHost({
+        onRequest: ({ method, params, fake }) => {
+          if (method === "session/resume")
+            return { state: { session: { id: params.sessionId, goal, status: { type: "idle" } } } };
+          if (method === "goal/get") return { goal };
+          if (method !== "goal/set") return;
+          const sessionId = fake.sessionId();
+          fake.emitNotification("turn/started", { sessionId, turn: { id: "next" } });
+          fake.emitNotification("session/updated", {
+            sessionId,
+            patch: [{ op: "replace", path: "/goal/status", value: "complete" }],
+          });
+          fake.emitTextTurn("next", "Build fixed");
+          return { goal: { ...goal, status: "active", revision: 4 } };
+        },
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const original = yield* AdapterHarness.open(adapter);
+      const thread = yield* original.ensureThread();
+      const next = yield* AdapterHarness.open(adapter);
+      const runId = RunId.make("restart");
+      const resumed = yield* next.session.resumeThread({
+        providerThread: {
+          ...thread.currentProviderThread(),
+          goal: { objective: goal.objective, status: "active" },
+        },
+        restartContinuationRunId: runId,
+        restartNativeTurnId: "crashed-step",
+      });
+      // Without interruptLeftTurn, Vibe starts the abandoned model request during session/resume.
+      assert.isTrue(
+        fake.requests.find((r) => r.method === "session/resume")?.params.interruptLeftTurn,
+      );
+      const restored = yield* next.ensureThread({ existingProviderThread: resumed });
+      const { terminal } = yield* restored.turn("Continue", { runId, runOrdinal: 2 });
+      assert.equal(terminal.status, "completed");
+      assert.equal(restored.currentProviderThread().goal?.status, "complete");
+      assert.equal(next.assistantText(), "Build fixed");
+      assert.isFalse(fake.requests.some((r) => r.method === "turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
   it.effect(
     "interrupts a goal step bound before its start notification and keeps the objective",
     () =>

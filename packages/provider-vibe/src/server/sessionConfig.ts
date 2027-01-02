@@ -5,27 +5,29 @@ import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failu
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protocol.ts";
+import {
+  vibeApprovalPolicyForRuntimeMode,
+  VibeConfigReadResult,
+  VibeStatsUpdatedParams,
+} from "./protocol.ts";
 import { decodeReply, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
 
-const activeModelConfig = Schema.Struct({
-  activeModel: Schema.Struct({
-    alias: Schema.String,
-    thinking: Schema.String,
-    name: Schema.optional(Schema.String),
+const runtimeModel = Schema.Struct({
+  config: Schema.Struct({
+    activeModel: Schema.Struct({
+      alias: Schema.String,
+      thinking: Schema.String,
+      name: Schema.optional(Schema.String),
+    }),
   }),
+  stats: Schema.optional(VibeStatsUpdatedParams.fields.stats),
 });
+export const decodeRuntimeModel = Schema.decodeUnknownOption(runtimeModel);
+export type VibeRuntimeModel = typeof runtimeModel.Type;
 const decodeRuntime = Schema.decodeUnknownEffect(
   Schema.Struct({
     runtime: Schema.Struct({
-      config: activeModelConfig,
-      stats: Schema.optional(
-        Schema.Struct({
-          inputPricePerMillion: Schema.optional(Schema.Number),
-          outputPricePerMillion: Schema.optional(Schema.Number),
-          cachedInputPricePerMillion: Schema.optional(Schema.NullOr(Schema.Number)),
-        }),
-      ),
+      ...runtimeModel.fields,
       activeApprovalPolicy: Schema.Struct({ name: Schema.String }),
       bypassToolPermissions: Schema.Boolean,
       contextWindow: Schema.optional(Schema.Number),
@@ -52,14 +54,13 @@ const decodeEffectiveConfig = Schema.decodeUnknownEffect(
 );
 const decodeModelWrite = Schema.decodeUnknownEffect(
   Schema.Struct({
-    runtime: Schema.Struct({ config: activeModelConfig }),
+    runtime: runtimeModel,
     status: Schema.Literals(["applied", "pending"]),
     rejected: Schema.optional(Schema.Boolean),
     failures: Schema.optional(Schema.Array(Schema.String)),
     reason: Schema.optional(Schema.NullOr(Schema.String)),
   }),
 );
-export type VibeModelConfig = typeof activeModelConfig.Type;
 
 const fileTools = new Set(["read_file", "grep", "write_file", "edit"]);
 const shellTools = new Set(["bash", "git_bash", "powershell"]);
@@ -249,7 +250,7 @@ export function makeVibeSessionConfig(rpc: RpcCaller, cwd: string, instanceId: P
     if (result.rejected || result.failures?.length) {
       return yield* userError("model", { cause: result.reason || result.failures?.join("; ") });
     }
-    return result.status === "pending" ? undefined : result.runtime.config;
+    return result.status === "pending" ? undefined : result.runtime;
   });
 
   return { resolveModel, readRuntime, writeModel, reloadConfig };

@@ -49,23 +49,31 @@ describe("provider-vibe usage", () => {
         };
         let n = 0;
         const { host, fake } = yield* makeFakeVibeHost({
-          onRequest: ({ method }) =>
-            method === "config/effective/read"
-              ? {
-                  config: {
-                    tools: {},
-                    models: [
-                      {
-                        alias: "review",
-                        name: "child-model",
-                        input_price: 2,
-                        output_price: 4,
-                        cached_input_price: 0.25,
-                      },
-                    ],
-                  },
-                }
-              : undefined,
+          onRequest: ({ method }) => {
+            if (method === "config/model/write")
+              return {
+                status: "applied",
+                runtime: {
+                  config: { activeModel: { alias: "other-model", thinking: "high" } },
+                  stats: { inputPricePerMillion: 0, outputPricePerMillion: 0 },
+                },
+              };
+            if (method === "config/effective/read")
+              return {
+                config: {
+                  tools: {},
+                  models: [
+                    {
+                      alias: "review",
+                      name: "child-model",
+                      input_price: 2,
+                      output_price: 4,
+                      cached_input_price: 0.25,
+                    },
+                  ],
+                },
+              };
+          },
           onTurnStart: ({ turnId, fake }) => {
             n++;
             const event = {
@@ -91,7 +99,10 @@ describe("provider-vibe usage", () => {
               });
               fake.emitNotification("runtime/updated", {
                 sessionId: fake.sessionId(),
-                runtime: { config: { activeModel: { alias: "other-model" } } },
+                runtime: {
+                  config: { activeModel: { alias: "other-model", thinking: "high" } },
+                  stats: { inputPricePerMillion: 0, outputPricePerMillion: 0 },
+                },
               });
               event.stats.cachedInputPricePerMillion = 1.5;
               for (const [status, tokens] of [
@@ -186,12 +197,104 @@ describe("provider-vibe usage", () => {
           ]),
           [
             ["test-model", 75, 25, 10, 1],
-            ["other-model", 75, 25, 10, 1.5],
+            ["other-model", 75, 25, 10, undefined],
             ["child-model", 40, 0, 0, 0.25],
             ["unknown", 75, 25, 10, undefined],
           ],
         );
       }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect("only charges new child tokens to the resolved model after a restart", () =>
+    Effect.gen(function* () {
+      if (vibeUsageReader.kind !== "scan") throw new Error("Expected scan reader");
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { paths } = yield* ProviderHost;
+      const instanceId = ProviderInstanceId.make("vibe");
+      const environment = { VIBE_HOME: paths.baseDir };
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          vibe: {
+            driver: VIBE_DRIVER,
+            usageAccess: "allowed" as const,
+            environment: [{ name: "VIBE_HOME", value: paths.baseDir, sensitive: false }],
+          },
+        },
+      };
+      yield* (yield* TestProviderHostSettings).set(settings);
+      const child = (inputTokens: number) => ({
+        id: "inherited",
+        model: null,
+        updatedAt: 1_770_000_000_000 + inputTokens,
+        status: { type: "idle" },
+        tokenUsage: { inputTokens, outputTokens: 0 },
+      });
+      const { host } = yield* makeFakeVibeHost({
+        onRequest: ({ method, params }) => {
+          if (method === "session/resume")
+            return {
+              state: { session: { id: params.sessionId, model: null }, childSessions: [child(60)] },
+            };
+          if (method === "runtime/read")
+            return {
+              runtime: {
+                activeApprovalPolicy: { name: "ask" },
+                bypassToolPermissions: false,
+                config: {
+                  activeModel: { alias: "test-model", name: "actual-model", thinking: "high" },
+                },
+                stats: { inputPricePerMillion: 2, outputPricePerMillion: 4 },
+              },
+            };
+        },
+        onTurnStart: ({ turnId, fake }) => {
+          fake.emitNotification("session/childSessionUpdated", {
+            sessionId: fake.sessionId(),
+            childSession: child(100),
+          });
+          fake.emitTextTurn(turnId, "Done");
+        },
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId, host: { ...host, environment } });
+      const saved = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* AdapterHarness.open(adapter);
+          return (yield* client.ensureThread()).currentProviderThread();
+        }),
+      );
+      const client = yield* AdapterHarness.open(adapter);
+      const resumed = yield* client.session.resumeThread({ providerThread: saved });
+      const thread = yield* client.ensureThread({ existingProviderThread: resumed });
+      yield* thread.turn("Check the child");
+      const dir = path.join(paths.baseDir, "logs", "session", "unified", "inherited");
+      yield* fs.makeDirectory(dir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(dir, "listing-summary.json"),
+        JSON.stringify({
+          entry: { session: child(100) },
+        }),
+      );
+      const [scan] = yield* vibeUsageReader.scan({
+        instances: [{ instanceId, environment, config: ENABLED_VIBE_SETTINGS, configured: true }],
+        settings,
+        stateDir: paths.stateDir,
+        windowStartMs: 0,
+        retentionCutoffMs: 0,
+        awaitRefresh: true,
+      });
+      assert.deepEqual(
+        scan?.files?.[0]?.records.map((r) => [
+          r.model,
+          r.totals.uncachedInputTokens,
+          r.modelPrices?.inputCostPerMillionTokens,
+        ]),
+        [
+          ["actual-model", 40, 2],
+          ["unknown", 60, undefined],
+        ],
+      );
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it("parses unified session usage and computes uncached/cached input tokens", () => {
     const record = parseVibeSessionUsage({

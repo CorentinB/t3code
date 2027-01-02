@@ -17,6 +17,7 @@ import {
   type VibeStatsUpdatedParams,
 } from "./protocol.ts";
 import { resolveVibeHome } from "./settingsFiles.ts";
+import type { VibeRuntimeModel } from "./sessionConfig.ts";
 import type { RpcCaller } from "./sessionOperations.ts";
 
 const count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
@@ -47,10 +48,13 @@ function rates(input: unknown, output: unknown, cache: unknown) {
   };
 }
 
-type Model = { name: string; alias: string; modelPrices?: UsageModelPriceOverride };
+type Model = { name: string; alias: string; modelPrices?: UsageModelPriceOverride | null };
 type Stats = (typeof VibeStatsUpdatedParams.Type)["stats"];
 
 function prices(stats: Stats) {
+  // Two zeroes mean Vibe has no rate for this model. Never borrow a pending model's price.
+  if (stats.inputPricePerMillion === 0 && stats.outputPricePerMillion === 0)
+    return { modelPrices: null };
   return rates(
     stats.inputPricePerMillion,
     stats.outputPricePerMillion,
@@ -109,7 +113,7 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
     let rootId = "";
     const children = new Map<
       string,
-      { input: number; cached: number; output: number; model: Model }
+      { input: number; cached: number; output: number; model: Model | undefined }
     >();
 
     const save = Effect.fnUntraced(function* (
@@ -180,7 +184,7 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
         lastTurnCachedTokens: cached,
       } = stats;
       const model = bound ?? selected;
-      if (model && !model.modelPrices) Object.assign(model, prices(stats));
+      if (model && model.modelPrices === undefined) Object.assign(model, prices(stats));
       if (sessionPromptTokens == null || sessionCompletionTokens == null) return;
       const next = sessionPromptTokens + sessionCompletionTokens;
       if (next <= through) return;
@@ -223,10 +227,10 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
       const cached = Math.min(input, cachedInputTokens);
       const previous = children.get(id);
       const name = asString(asRecord(item?.model)?.displayName);
+      if (previous && input + output <= previous.input + previous.output) return;
       const model = previous?.model ?? (name ? { name, alias: name } : (bound ?? selected));
-      if (!model || (previous && input + output <= previous.input + previous.output)) return;
       children.set(id, { input, cached, output, model });
-      if (initial || input + output === 0) return;
+      if (initial || input + output === 0 || !model) return;
       yield* save(
         id,
         {
@@ -248,13 +252,18 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
         rootId = session.id;
         const usage = session.tokenUsage;
         through = usage ? usage.inputTokens + usage.outputTokens : 0;
-        selected = session.model ? { name: session.model, alias: session.model } : undefined;
+        // A resumed session exposes only an optional alias. Save each child's baseline now
+        // and bind inherited calls to the resolved model when its runtime arrives.
+        selected = undefined;
         bound = undefined;
         summarizing = false;
         children.clear();
       },
-      select: (alias: string, name: string, stats?: Stats) => {
-        selected = { name, alias, ...(stats ? prices(stats) : {}) };
+      select: ({ config: { activeModel }, stats }: VibeRuntimeModel) => {
+        const { alias, name } = activeModel;
+        const first = !selected;
+        selected = { name: name ?? alias, alias, ...(stats ? prices(stats) : {}) };
+        if (first) for (const child of children.values()) child.model ??= selected;
       },
       start: () => {
         // Vibe can reprice its projected runtime immediately while a model change is pending.
