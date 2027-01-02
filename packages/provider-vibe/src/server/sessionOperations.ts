@@ -66,6 +66,8 @@ const userProblems = {
     "Vibe did not apply this access mode. Check your Vibe settings and agent profile, or ask your organization",
   command_approval:
     "Supervised needs Vibe's command hook. Update Mistral Vibe and enable client hooks",
+  hook_conflict:
+    "Vibe saved this session with different command hooks. Finish or stop the work in its original client",
   signed_out: "Vibe has no valid credentials. Run `vibe` to sign in, or set the API key it needs",
   key_conflict: "Vibe is signed in, but an API key is also set. Remove the key or sign out",
   outdated: "A newer Vibe version saved this conversation. Update Vibe",
@@ -113,6 +115,12 @@ export function describeRpcError(
   if (cause.code === "unauthorized") return userError("signed_out", { cause });
   if (method === "session/resume" && data?.harnessCode === "session_busy")
     return userError("busy", { cause });
+  if (
+    method === "session/resume" &&
+    cause.code === "conflict" &&
+    cause.detail.includes("client hooks differ")
+  )
+    return userError("hook_conflict", { cause });
   if (asString(data?.harnessCode)?.startsWith("store_requires_newer_"))
     return userError("outdated", { cause });
   if (data?.kind === "configuration" || data?.agentSocketOutcome === "config_error")
@@ -294,6 +302,16 @@ const decodeFork = Schema.decodeUnknownEffect(
   Schema.Struct({ ...VibeSessionOpenResult.fields, sourceSessionId: Schema.String }),
 );
 
+function forkMessages(history: ReadonlyArray<Record<string, unknown>>) {
+  return history.flatMap((entry) => {
+    if (entry.type !== "message" || asRecord(entry.outcome)?.type === "discarded") return [];
+    const text = extractMessageText(entry);
+    return entry.role === "user" || (entry.role === "assistant" && text)
+      ? [{ role: entry.role, text }]
+      : [];
+  });
+}
+
 export const forkVibeThread = Effect.fn("VibeOps.forkThread")(function* (
   rpc: RpcCaller,
   sourceSessionId: string,
@@ -309,7 +327,15 @@ export const forkVibeThread = Effect.fn("VibeOps.forkThread")(function* (
   if (args.sourceBusy || boundary?.strength !== "strong" || !boundary.nativeId)
     return yield* protocolError("Cannot identify a settled Vibe turn to copy");
   const history = yield* readVibeHistory(rpc, sourceSessionId);
-  const index = history.findIndex((e) => isPrompt(e) && e.turnId === boundary.nativeId);
+  // The cut stops at the next user message, which can be a steer in the same turn.
+  const index = history.findLastIndex(
+    (e) =>
+      e.turnId === boundary.nativeId &&
+      e.type === "message" &&
+      e.role === "user" &&
+      (e.source === "turn_start" || e.source === "turn_steer") &&
+      asRecord(e.outcome)?.type !== "discarded",
+  );
   const entryId = asString(history[index]?.id);
   // A fork made from a compacted prefix can contain the summary of later turns.
   if (!entryId || history.some((e, i) => i >= index && vibeCompactionStatus(e) === "completed"))
@@ -323,19 +349,36 @@ export const forkVibeThread = Effect.fn("VibeOps.forkThread")(function* (
     agentConfig: { cwd },
     historyLimit: 500,
   }).pipe(Effect.flatMap(decodeReply(decodeFork, "Invalid Vibe fork response")));
-  const last = history.findLast((e) => e.type === "message" && e.turnId === boundary.nativeId);
-  const copied = state.history?.findLast((e) => e.type === "message");
-  if (
-    confirmed !== sourceSessionId ||
-    !state.session.id ||
-    state.session.id === sourceSessionId ||
-    !last ||
-    !copied ||
-    copied.role !== last.role ||
-    extractMessageText(copied) !== extractMessageText(last)
-  )
-    return yield* protocolError("Vibe did not confirm the requested fork boundary");
-  return state.session.id;
+  const sessionId = state.session.id;
+  if (confirmed !== sourceSessionId || !sessionId || sessionId === sourceSessionId)
+    return yield* protocolError("Vibe did not confirm the source of the new session");
+  return yield* Effect.gen(function* () {
+    const end = history.findLastIndex((e) => e.turnId === boundary.nativeId);
+    const start = history.findLastIndex((e) => vibeCompactionStatus(e) === "completed") + 1;
+    const expected = forkMessages(history.slice(start, end + 1));
+    const copied = forkMessages(
+      state.historyBeforeCursor ? yield* readVibeHistory(rpc, sessionId) : (state.history ?? []),
+    );
+    // Imported messages have new IDs. Match the retained exchange, even when two replies are identical.
+    const offset = start > 0 ? copied.length - expected.length : 0;
+    if (
+      !expected.length ||
+      copied.length !== offset + expected.length ||
+      expected.some(
+        (e, i) => copied[i + offset]?.role !== e.role || copied[i + offset]?.text !== e.text,
+      )
+    )
+      return yield* protocolError("Vibe did not confirm the requested fork boundary");
+    // Vibe pins the stored source folder even when session/fork received a different cwd.
+    if (state.session.cwd && state.session.cwd !== cwd) {
+      const moved = yield* rpc("session/relocate", { sessionId, cwd }).pipe(
+        Effect.flatMap(decodeReply(decodeSessionOpen, "Could not move the new Vibe session")),
+      );
+      if (moved.state.session.id !== sessionId || moved.state.session.cwd !== cwd)
+        return yield* protocolError("Vibe did not move the new conversation to this folder");
+    }
+    return sessionId;
+  }).pipe(Effect.onError(() => rpc("session/delete", { sessionId }, 5_000).pipe(Effect.ignore)));
 });
 
 export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
@@ -370,6 +413,7 @@ export const rewindVibeThread = Effect.fn("VibeOps.rewindThread")(function* (
   const dropIndex = history.findIndex(
     (e, i) =>
       i > index &&
+      !(!kept && args.providerThread.forkedFrom && e.turnId == null && e.source === "harness") &&
       ((e.type === "message" && (e.role === "user" || e.role === "assistant")) ||
         (e.turnId && (e.type === "reasoning" || e.type === "effect" || e.type === "callback"))) &&
       (!kept || e.turnId !== keptId),

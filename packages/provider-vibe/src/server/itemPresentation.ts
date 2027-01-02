@@ -3,7 +3,7 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
-import { asRecord, asString } from "./protocol.ts";
+import { asRecord, asString, VIBE_COMMAND_DENIED } from "./protocol.ts";
 
 type Fields<
   T extends OrchestrationV2TurnItem["type"],
@@ -22,8 +22,14 @@ export type VibeToolPresentation = {
 );
 
 /** The user, a rule or Smart Approve refused the call, so it never ran. */
-export const vibeToolDeclined = (entry: Record<string, unknown>) =>
-  asRecord(asRecord(entry.state)?.error)?.code === "tool_denied";
+export const vibeToolDeclined = (entry: Record<string, unknown>) => {
+  const state = asRecord(entry.state);
+  return (
+    asRecord(state?.error)?.code === "tool_denied" ||
+    (state?.status === "skipped" &&
+      asString(state.reason)?.startsWith(VIBE_COMMAND_DENIED) === true)
+  );
+};
 
 export function vibeEffectStatus(entry: Record<string, unknown>): OrchestrationV2TurnItemStatus {
   const state = asRecord(entry.state);

@@ -29,6 +29,8 @@ export const commandHook = {
   timeoutSeconds: 300,
 };
 
+export const VIBE_COMMAND_DENIED = "User declined the command";
+
 export const VibeModelEntry = Schema.Struct({
   name: Schema.String,
   alias: Schema.String,
@@ -90,6 +92,16 @@ export const VibePublicTurn = Schema.Struct({
 export type VibePublicTurn = typeof VibePublicTurn.Type;
 
 export const VibePublicSession = Schema.Struct({
+  cwd: Schema.optional(Schema.NullOr(Schema.String)),
+  tokenUsage: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        inputTokens: Schema.Number,
+        outputTokens: Schema.Number,
+        cachedInputTokens: Schema.optional(Schema.Number),
+      }),
+    ),
+  ),
   goal: Schema.optional(Schema.NullOr(JsonObject)),
   rootSessionId: Schema.optional(Schema.NullOr(Schema.String)),
   status: Schema.optional(
@@ -156,7 +168,14 @@ export const VibeTurnRetryingParams = Schema.Struct({
 
 export const VibeStatsUpdatedParams = Schema.Struct({
   sessionId: Schema.String,
+  emittedAt: Schema.optional(Schema.Number),
   stats: Schema.Struct({
+    sessionPromptTokens: Schema.optional(Schema.Number),
+    sessionCompletionTokens: Schema.optional(Schema.Number),
+    sessionCachedTokens: Schema.optional(Schema.Number),
+    inputPricePerMillion: Schema.optional(Schema.Number),
+    outputPricePerMillion: Schema.optional(Schema.Number),
+    cachedInputPricePerMillion: Schema.optional(Schema.NullOr(Schema.Number)),
     contextTokens: Schema.optional(Schema.Number),
     lastTurnPromptTokens: Schema.optional(Schema.Number),
     lastTurnCompletionTokens: Schema.optional(Schema.Number),

@@ -1,5 +1,5 @@
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+import type { ServerSettings, UsageModelPriceOverride } from "@t3tools/contracts/settings";
 import type {
   UsageProviderKind,
   UsageReadError,
@@ -21,6 +21,8 @@ export interface UsageRecord {
   /** The part of `totals.cacheCreationTokens` written with a 1-hour TTL. */
   readonly cacheCreation1hTokens?: number;
   readonly reportedCostUsd: number | null;
+  /** Rates in force at the time of this request, distinct from an invoiced amount. */
+  readonly modelPrices?: UsageModelPriceOverride;
   readonly speed: UsageSpeed;
   /** Number of underlying model requests summed into a turn summary when > 1. */
   readonly modelCalls?: number;

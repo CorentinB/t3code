@@ -315,13 +315,13 @@ describe("Vibe replay fixtures", () => {
               anchors.push(params.entryId);
               return {
                 sourceSessionId: sentTo[0],
-                state: { session: { id: "fork" }, history: history.slice(0, 2) },
+                state: { session: { id: "fork" }, history: history.slice(0, 3) },
               };
             }
           },
           onTurnStart: ({ turnId, fake }) => {
             sentTo.push(fake.sessionId());
-            const text = `Answer ${sentTo.length}`;
+            const text = "Done";
             history.push(
               {
                 id: `prompt-${sentTo.length}`,
@@ -329,7 +329,20 @@ describe("Vibe replay fixtures", () => {
                 type: "message",
                 role: "user",
                 source: "turn_start",
+                content: [{ type: "text", text: `Prompt ${sentTo.length}` }],
               },
+              ...(sentTo.length === 1
+                ? [
+                    {
+                      id: "steer-1",
+                      turnId,
+                      type: "message",
+                      role: "user",
+                      source: "turn_steer",
+                      content: [{ type: "text", text: "One more detail" }],
+                    },
+                  ]
+                : []),
               {
                 id: `reply-${sentTo.length}`,
                 turnId,
@@ -342,7 +355,7 @@ describe("Vibe replay fixtures", () => {
           },
         },
         () => {
-          assert.deepEqual(anchors, ["prompt-1"]);
+          assert.deepEqual(anchors, ["steer-1"]);
           assert.deepEqual(sentTo, ["vibe-test-session-1", "vibe-test-session-1", "fork"]);
         },
       );

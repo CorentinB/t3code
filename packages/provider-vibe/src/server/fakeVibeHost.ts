@@ -184,10 +184,10 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
       },
     ];
 
-    const makeState = (sessionId: string) => ({
+    const makeState = (sessionId: string, cwd?: string) => ({
       session: {
         id: sessionId,
-        cwd: "/tmp/vibe-test",
+        cwd: cwd ?? "/tmp/vibe-test",
         model: null,
         reasoningEffort: null,
       },
@@ -283,7 +283,12 @@ export const makeFakeVibeHost = (options: FakeVibeHostOptions = {}) =>
                     const requested =
                       typeof params.sessionId === "string" ? params.sessionId : currentSessionId;
                     currentSessionId = requested;
-                    return Effect.succeed({ state: makeState(currentSessionId) });
+                    return Effect.succeed({
+                      state: makeState(
+                        currentSessionId,
+                        (params.agentConfig as { cwd?: string }).cwd,
+                      ),
+                    });
                   }
                   case "session/read":
                     return Effect.succeed({

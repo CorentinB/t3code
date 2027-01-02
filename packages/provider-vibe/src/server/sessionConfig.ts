@@ -9,7 +9,11 @@ import { vibeApprovalPolicyForRuntimeMode, VibeConfigReadResult } from "./protoc
 import { decodeReply, protocolError, userError, type RpcCaller } from "./sessionOperations.ts";
 
 const activeModelConfig = Schema.Struct({
-  activeModel: Schema.Struct({ alias: Schema.String, thinking: Schema.String }),
+  activeModel: Schema.Struct({
+    alias: Schema.String,
+    thinking: Schema.String,
+    name: Schema.optional(Schema.String),
+  }),
 });
 const decodeRuntime = Schema.decodeUnknownEffect(
   Schema.Struct({

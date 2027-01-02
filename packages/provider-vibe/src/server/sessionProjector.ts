@@ -149,7 +149,11 @@ export const callbackKey = (sessionId: string, callbackId: string) =>
   `${sessionId.length}:${sessionId}:${callbackId}`;
 
 export interface PendingCallbackState {
-  commandHook?: { readonly requestId: string | number; readonly toolCallId: string };
+  commandHook?: {
+    readonly requestId: string | number;
+    readonly toolCallId: string;
+    readonly forwardable: boolean;
+  };
   callback: Record<string, unknown>;
   response?: ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput;
   readonly callbackId: string;

@@ -17,6 +17,7 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import type { VibeSettings } from "../settings.ts";
 import { resolveVibeHome } from "./settingsFiles.ts";
+import { receiptDirectory, receiptName, splitVibeUsage } from "./usageReceipts.ts";
 
 const VibeTokenUsage = Schema.Struct({
   inputTokens: Schema.optional(Schema.Unknown),
@@ -168,6 +169,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
       settings,
       windowStartMs,
       retentionCutoffMs,
+      stateDir,
       fromMemory,
       maxStaleMs,
     }) {
@@ -206,7 +208,8 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         });
       };
       for (const dir of unifiedDirs) {
-        const previous = scansByDir.get(dir);
+        const key = `${stateDir ?? ""}\0${dir}`;
+        const previous = scansByDir.get(key);
         const cached = previous && previous.coveredSince <= since ? previous : undefined;
         const age = cached ? startedAt - cached.startedAt : Infinity;
         if (
@@ -222,22 +225,26 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
         }
         const remember = (scan: ProviderUsageScan) => {
           append(scan);
-          const current = scansByDir.get(dir);
+          const current = scansByDir.get(key);
           if (current === previous || !current || current.startedAt <= startedAt)
-            scansByDir.set(dir, { startedAt, coveredSince: retentionCutoffMs, scan });
+            scansByDir.set(key, { startedAt, coveredSince: retentionCutoffMs, scan });
         };
         const entries = yield* Effect.result(fs.readDirectory(dir));
         if (Result.isFailure(entries)) {
           if (entries.failure.reason._tag === "NotFound")
             remember({ dir, status: "missing", files: null });
           else {
-            if (scansByDir.get(dir) === previous) scansByDir.delete(dir);
+            if (scansByDir.get(key) === previous) scansByDir.delete(key);
             scans.push({ dir, status: "failed", files: null });
           }
           continue;
         }
 
         let skipped = 0;
+        const receipts = stateDir && receiptDirectory(path, stateDir, dir);
+        const available = new Set(
+          receipts ? yield* fs.readDirectory(receipts).pipe(Effect.orElseSucceed(() => [])) : [],
+        );
         const neededRoots = new Set<string>();
         const summaries = yield* Effect.forEach(
           entries.success,
@@ -292,7 +299,15 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
                 const model = sessionModel(input);
                 if (model) rootModels.set(id, model);
               }
-              if (summary.include) return { path: listingPath, input, rootSessionId };
+              if (!summary.include) return;
+              const file = receiptName(id);
+              const details =
+                receipts && available.has(file)
+                  ? yield* fs
+                      .readFileString(path.join(receipts, file))
+                      .pipe(Effect.orElseSucceed(() => ""))
+                  : "";
+              return { path: listingPath, input, rootSessionId, details };
             }),
           { concurrency: 8 },
         );
@@ -308,9 +323,11 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
               session.input,
               root ? rootModels.get(root) : undefined,
             );
-            return record && record.timestampMs >= retentionCutoffMs
-              ? [{ path: session.path, records: [record] }]
-              : [];
+            if (!record) return [];
+            const records = splitVibeUsage(record, session.details, vibeRateModel).filter(
+              (r) => r.timestampMs >= retentionCutoffMs,
+            );
+            return records.length ? [{ path: session.path, records }] : [];
           }),
         });
       }

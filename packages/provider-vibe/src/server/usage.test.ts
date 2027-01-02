@@ -1,13 +1,116 @@
 import { describe, it, assert } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import { TestProviderHostSettings } from "@t3tools/provider-testing/TestProviderHost";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { parseVibeSessionUsage, vibeUsageReader } from "./usage.ts";
-import { ENABLED_VIBE_SETTINGS, VIBE_DRIVER, VIBE_PLATFORM_LAYER } from "./fakeVibeHost.ts";
+import {
+  ENABLED_VIBE_SETTINGS,
+  VIBE_DRIVER,
+  VIBE_PLATFORM_LAYER,
+  makeFakeVibeHost,
+} from "./fakeVibeHost.ts";
+import { makeVibeAdapter } from "./adapter.ts";
 
 describe("provider-vibe usage", () => {
+  it.effect(
+    "keeps live model changes and cached rates separate without duplicating session totals",
+    () =>
+      Effect.gen(function* () {
+        if (vibeUsageReader.kind !== "scan") throw new Error("Expected scan reader");
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { paths } = yield* ProviderHost;
+        const instanceId = ProviderInstanceId.make("vibe");
+        const environment = { VIBE_HOME: paths.baseDir };
+        const settings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            vibe: {
+              driver: VIBE_DRIVER,
+              usageAccess: "allowed" as const,
+              environment: [{ name: "VIBE_HOME", value: paths.baseDir, sensitive: false }],
+            },
+          },
+        };
+        let n = 0;
+        const { host, fake } = yield* makeFakeVibeHost({
+          onTurnStart: ({ turnId, fake }) => {
+            n++;
+            const event = {
+              sessionId: fake.sessionId(),
+              emittedAt: 1_770_000_000_000 + n,
+              stats: {
+                sessionPromptTokens: n * 100,
+                sessionCompletionTokens: n * 10,
+                sessionCachedTokens: n * 25,
+                lastTurnPromptTokens: 100,
+                lastTurnCompletionTokens: 10,
+                lastTurnCachedTokens: 25,
+                inputPricePerMillion: n,
+                cachedInputPricePerMillion: n / 2,
+                outputPricePerMillion: 5,
+              },
+            };
+            fake.emitNotification("session/statsUpdated", event);
+            fake.emitNotification("session/statsUpdated", event);
+            fake.emitTextTurn(turnId, "Done");
+          },
+        });
+        const adapter = yield* makeVibeAdapter({ instanceId, host: { ...host, environment } });
+        const client = yield* AdapterHarness.open(adapter);
+        const thread = yield* client.ensureThread();
+        yield* thread.turn("Before consent");
+        assert.isFalse(yield* fs.exists(path.join(paths.stateDir, "usage", "vibe")));
+        yield* (yield* TestProviderHostSettings).set(settings);
+        yield* thread.turn("First model");
+        yield* thread.turn("Switch model", {
+          modelSelection: { instanceId, model: "other-model" },
+        });
+        const dir = path.join(paths.baseDir, "logs", "session", "unified", fake.sessionId());
+        yield* fs.makeDirectory(dir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(dir, "listing-summary.json"),
+          JSON.stringify({
+            entry: {
+              session: {
+                id: fake.sessionId(),
+                updatedAt: 1_770_000_000_004,
+                model: "other-model",
+                tokenUsage: { inputTokens: 300, cachedInputTokens: 75, outputTokens: 30 },
+              },
+            },
+          }),
+        );
+        const [scan] = yield* vibeUsageReader.scan({
+          instances: [{ instanceId, environment, config: ENABLED_VIBE_SETTINGS, configured: true }],
+          settings,
+          stateDir: paths.stateDir,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh: true,
+        });
+        const records = scan?.files?.flatMap((f) => f.records) ?? [];
+        assert.deepEqual(
+          records.map((r) => [
+            r.model,
+            r.totals.uncachedInputTokens,
+            r.totals.cachedInputTokens,
+            r.totals.outputTokens,
+            r.modelPrices?.cacheReadCostPerMillionTokens,
+          ]),
+          [
+            ["test-model", 75, 25, 10, 1],
+            ["other-model", 75, 25, 10, 1.5],
+            ["Vibe (unattributed)", 75, 25, 10, undefined],
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
   it("parses unified session usage and computes uncached/cached input tokens", () => {
     const record = parseVibeSessionUsage({
       sessionDirName: "sess-dir-1",

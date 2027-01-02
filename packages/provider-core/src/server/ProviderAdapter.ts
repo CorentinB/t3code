@@ -810,6 +810,8 @@ export interface ProviderAdapterRollbackThreadInput {
 }
 
 export interface ProviderAdapterForkThreadInput {
+  /** The row T3 allocated for this fork before opening the destination session. */
+  readonly targetProviderThreadId?: ProviderThreadId;
   /** A later run is active, possibly in a different provider session. */
   readonly sourceBusy?: boolean;
   /** Recheck after copying an unbounded history outside the source's startup lease. */

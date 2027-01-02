@@ -80,7 +80,7 @@ describe("VibeAdapter", () => {
         assert.equal((yield* turn.awaitTerminal()).status, "completed");
         assert.deepEqual(answers, [
           [1, { decision: "allow" }],
-          [2, { decision: "deny", reason: "Already checked" }],
+          [2, { decision: "deny", reason: "User declined the command. Already checked" }],
         ]);
       }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
@@ -96,6 +96,62 @@ describe("VibeAdapter", () => {
       );
       assert.include(makeProviderFailure({ cause: error }).message, "command hook");
       assert.isFalse(fake.requests.some((request) => request.method === "turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
+  );
+  it.effect("expires a command hook when Vibe skips the call before the turn ends", () =>
+    Effect.gen(function* () {
+      const responses: unknown[] = [];
+      const { host, fake } = yield* makeFakeVibeHost({
+        onTurnStart: ({ fake, turnId }) =>
+          fake.sendServerRequest(1, "hooks/invoke", {
+            hookId: "t3.command",
+            hookType: "pre_tool",
+            sessionId: fake.sessionId(),
+            turnId,
+            input: {
+              toolName: "process.start",
+              toolCallId: "call",
+              toolInput: {
+                command: "echo test",
+                env: { EXAMPLE: "private-value" },
+              },
+            },
+          }),
+        onRespond: (_, result) => responses.push(result),
+      });
+      const adapter = yield* makeVibeAdapter({ instanceId: ProviderInstanceId.make("vibe"), host });
+      const client = yield* AdapterHarness.open(adapter);
+      const thread = yield* client.ensureThread();
+      const turn = yield* thread.startTurn("Run");
+      const request = yield* turn.awaitRequest();
+      const started = yield* turn.awaitStarted();
+      const turnId = started.nativeTurnRef!.nativeId!;
+      fake.emitNotification("history/entryAdded", {
+        sessionId: fake.sessionId(),
+        turnId,
+        entry: {
+          type: "notice",
+          id: "notice-1",
+          detail: {
+            kind: "hook_completed",
+            hookName: "t3.command",
+            scope: "pre_tool",
+            toolCallId: "call",
+            status: "error",
+          },
+        },
+      });
+      yield* client.awaitEventOf(
+        "runtime_request.updated",
+        (e) => e.runtimeRequest.id === request.id && e.runtimeRequest.status === "cancelled",
+      );
+      const item = client.turnItems().find((i) => i.type === "approval_request");
+      assert.include(item?.reason ?? "", "EXAMPLE");
+      assert.notInclude(JSON.stringify(item), "private-value");
+      yield* Effect.flip(turn.respond({ requestId: request.id, decision: "accept" }));
+      assert.deepEqual(responses, []);
+      fake.emitTextTurn(turnId, "Skipped");
+      yield* turn.awaitTerminal();
     }).pipe(Effect.scoped, Effect.provide(VIBE_PLATFORM_LAYER)),
   );
   it("distinguishes a persistent command prefix from a one-command grant and keeps denial available", () => {
@@ -1313,6 +1369,14 @@ describe("VibeAdapter", () => {
       const next = yield* AdapterHarness.open(adapter, { model: "test-model" });
       for (const [error, message] of [
         [{ code: "conflict", data: { harnessCode: "session_busy" } }, "open elsewhere"],
+        [
+          {
+            code: "conflict",
+            detail:
+              "Cannot resume an interrupted session when client hooks differ from the session's saved bindings",
+          },
+          "original client",
+        ],
         [{ code: "invalid_params", data: { kind: "configuration" } }, "config.toml"],
         [{ code: "internal_error", data: { agentSocketOutcome: "config_error" } }, "config.toml"],
         [{ code: "invalid_params", data: { kind: "configuration", env_key: "K" } }, "API key"],

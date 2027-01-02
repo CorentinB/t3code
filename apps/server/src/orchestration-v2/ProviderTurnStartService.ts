@@ -3314,6 +3314,7 @@ export const layer: Layer.Layer<
                 runOrdinal: run.ordinal,
               },
               session.forkThread({
+                targetProviderThreadId: providerThread.id,
                 sourceBusy,
                 sourceAdvanced:
                   sourceProjection.thread.projectId === projection.thread.projectId &&
