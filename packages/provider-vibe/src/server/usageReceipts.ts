@@ -272,21 +272,27 @@ export const makeVibeUsageRecorder = Effect.fn("VibeUsage.makeRecorder")(functio
   };
 });
 
+export function readVibeReceipts(text: string) {
+  const receipts: Array<typeof Receipt.Type> = [];
+  for (const line of text.split("\n")) {
+    const parsed = decode(line);
+    if (Option.isSome(parsed)) receipts.push(parsed.value);
+  }
+  return receipts;
+}
+
 /** Reconcile with Vibe's authoritative total, including calls from outside T3 or before consent. */
 export function splitVibeUsage(
   summary: UsageRecord,
-  text: string,
+  receipts: ReadonlyArray<typeof Receipt.Type>,
   rateModel: (model: string) => string,
 ) {
-  if (!text) return [summary];
+  if (!receipts.length) return [summary];
   const remaining = { ...summary.totals };
   const records: UsageRecord[] = [];
   let through = 0;
   const total = totalTokens(remaining);
-  for (const line of text.split("\n")) {
-    const parsed = decode(line);
-    if (Option.isNone(parsed)) continue;
-    const call = parsed.value;
+  for (const call of receipts) {
     const uncached = call.input - call.cached;
     if (
       call.through > total ||

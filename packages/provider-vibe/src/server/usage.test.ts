@@ -27,15 +27,25 @@ describe("provider-vibe usage", () => {
         const { paths } = yield* ProviderHost;
         const instanceId = ProviderInstanceId.make("vibe");
         const environment = { VIBE_HOME: paths.baseDir };
+        const copyHome = path.join(paths.baseDir, "copy");
+        const instances = [
+          { instanceId: ProviderInstanceId.make("copy"), environment: { VIBE_HOME: copyHome } },
+          { instanceId, environment },
+        ];
         const settings = {
           ...DEFAULT_SERVER_SETTINGS,
-          providerInstances: {
-            vibe: {
-              driver: VIBE_DRIVER,
-              usageAccess: "allowed" as const,
-              environment: [{ name: "VIBE_HOME", value: paths.baseDir, sensitive: false }],
-            },
-          },
+          providerInstances: Object.fromEntries(
+            instances.map(({ instanceId, environment }) => [
+              instanceId,
+              {
+                driver: VIBE_DRIVER,
+                usageAccess: "allowed" as const,
+                environment: [
+                  { name: "VIBE_HOME", value: environment.VIBE_HOME, sensitive: false },
+                ],
+              },
+            ]),
+          ),
         };
         let n = 0;
         const { host, fake } = yield* makeFakeVibeHost({
@@ -146,15 +156,26 @@ describe("provider-vibe usage", () => {
             },
           }),
         );
-        const [scan] = yield* vibeUsageReader.scan({
-          instances: [{ instanceId, environment, config: ENABLED_VIBE_SETTINGS, configured: true }],
+        // A second home can hold a copy of the session total without any live call details.
+        const copy = path.join(copyHome, "logs", "session", "unified", fake.sessionId());
+        yield* fs.makeDirectory(copy, { recursive: true });
+        yield* fs.copyFile(
+          path.join(dir, "listing-summary.json"),
+          path.join(copy, "listing-summary.json"),
+        );
+        const scans = yield* vibeUsageReader.scan({
+          instances: instances.map((instance) => ({
+            ...instance,
+            config: ENABLED_VIBE_SETTINGS,
+            configured: true,
+          })),
           settings,
           stateDir: paths.stateDir,
           windowStartMs: 0,
           retentionCutoffMs: 0,
           awaitRefresh: true,
         });
-        const records = scan?.files?.flatMap((f) => f.records) ?? [];
+        const records = scans.flatMap((scan) => scan.files?.flatMap((f) => f.records) ?? []);
         assert.sameDeepMembers(
           records.map((r) => [
             r.model,

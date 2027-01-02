@@ -17,7 +17,13 @@ import {
 } from "@t3tools/provider-core/server/usage";
 import type { VibeSettings } from "../settings.ts";
 import { resolveVibeHome } from "./settingsFiles.ts";
-import { awaitVibeUsage, receiptDirectory, receiptName, splitVibeUsage } from "./usageReceipts.ts";
+import {
+  awaitVibeUsage,
+  readVibeReceipts,
+  receiptDirectory,
+  receiptName,
+  splitVibeUsage,
+} from "./usageReceipts.ts";
 
 const VibeTokenUsage = Schema.Struct({
   inputTokens: Schema.optional(Schema.Unknown),
@@ -150,12 +156,20 @@ export function parseVibeSessionUsage(
   };
 }
 
+type SessionFile = {
+  readonly path: string;
+  readonly summary: UsageRecord;
+  readonly receipts: ReturnType<typeof readVibeReceipts>;
+};
+type VibeScan = Omit<ProviderUsageScan, "files"> & {
+  readonly files: readonly SessionFile[] | null;
+};
 const scansByDir = new Map<
   string,
   {
     readonly startedAt: number;
     readonly coveredSince: number;
-    readonly scan: ProviderUsageScan;
+    readonly scan: VibeScan;
   }
 >();
 
@@ -198,17 +212,7 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
 
       const startedAt = yield* Clock.currentTimeMillis;
       const since = Math.max(windowStartMs, retentionCutoffMs);
-      const scans: Array<ProviderUsageScan> = [];
-      const append = (scan: ProviderUsageScan) => {
-        scans.push({
-          ...scan,
-          files:
-            scan.files?.filter((file) =>
-              file.records.some((record) => record.timestampMs >= since),
-            ) ?? null,
-          ...(fromMemory ? { refreshing: true } : {}),
-        });
-      };
+      const scans: VibeScan[] = [];
       for (const dir of unifiedDirs) {
         const key = `${stateDir ?? ""}\0${dir}`;
         const previous = scansByDir.get(key);
@@ -222,11 +226,11 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
             age >= 0 &&
             age <= maxStaleMs)
         ) {
-          append(cached?.scan ?? { dir, files: [] });
+          scans.push(cached?.scan ?? { dir, files: [] });
           continue;
         }
-        const remember = (scan: ProviderUsageScan) => {
-          append(scan);
+        const remember = (scan: VibeScan) => {
+          scans.push(scan);
           const current = scansByDir.get(key);
           if (current === previous || !current || current.startedAt <= startedAt)
             scansByDir.set(key, { startedAt, coveredSince: retentionCutoffMs, scan });
@@ -325,15 +329,52 @@ export const vibeUsageReader: ProviderUsageReader<VibeSettings, FileSystem.FileS
               session.input,
               root ? rootModels.get(root) : undefined,
             );
-            if (!record) return [];
-            const records = splitVibeUsage(record, session.details, vibeRateModel).filter(
-              (r) => r.timestampMs >= retentionCutoffMs,
-            );
-            return records.length ? [{ path: session.path, records }] : [];
+            if (!record || record.timestampMs < retentionCutoffMs) return [];
+            return [
+              {
+                path: session.path,
+                summary: record,
+                receipts: session.details ? readVibeReceipts(session.details) : [],
+              },
+            ];
           }),
         });
       }
 
-      return scans;
+      // Copies of a session can have different sets of receipts. Reconcile once, before
+      // splitting the total into calls or filtering by date.
+      const sessions = new Map<string, SessionFile>();
+      for (const scan of scans) {
+        for (const file of scan.files ?? []) {
+          const { sessionId } = file.summary;
+          const previous = sessions.get(sessionId);
+          if (!previous) sessions.set(sessionId, file);
+          else {
+            const latest =
+              totalTokens(file.summary.totals) > totalTokens(previous.summary.totals)
+                ? file
+                : previous;
+            sessions.set(sessionId, {
+              ...latest,
+              receipts: [...previous.receipts, ...file.receipts].sort(
+                (a, b) => a.through - b.through,
+              ),
+            });
+          }
+        }
+      }
+      return scans.map((scan): ProviderUsageScan => ({
+        ...scan,
+        ...(fromMemory ? { refreshing: true } : {}),
+        files:
+          scan.files?.flatMap(({ path, summary }) => {
+            const file = sessions.get(summary.sessionId);
+            if (file?.path !== path) return [];
+            const records = splitVibeUsage(summary, file.receipts, vibeRateModel).filter(
+              (r) => r.timestampMs >= retentionCutoffMs,
+            );
+            return records.some((record) => record.timestampMs >= since) ? [{ path, records }] : [];
+          }) ?? null,
+      }));
     }),
   };
